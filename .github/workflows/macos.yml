@@ -1,0 +1,20 @@
+name: macOS
+
+# Off the push path: hosted macOS runners are scarce, and a job that never gets one is cancelled, which marks the
+# whole run failed. Weekly and on demand instead (Actions tab, or `gh workflow run macos.yml`).
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked --python 3.12
+      - run: uv run --python 3.12 pytest -q
+        env:
+          AISEKI_TEST_CONCURRENCY: "64"
