@@ -324,7 +324,7 @@ class Scheduler:
         self.ledger.append_history(_history_record(job, exit_code, peak, now))
         if peak is not None:
             peaks = self.ledger.read_peaks()
-            run = {"peak": peak, "gpus": _str_keys(job.peak), "exit": exit_code, "seconds": seconds, "end": now}
+            run = {"peak": peak, "gpus": job.peak, "exit": exit_code, "seconds": seconds, "end": now}
             record_peak(peaks, job.key, run)
             self.ledger.write_peaks(peaks)
         code = "lost (processes gone)" if exit_code is None else f"exit {exit_code}"
@@ -511,10 +511,6 @@ class Seat:
         os.environ.update(self.env)
 
 
-def _str_keys(values: dict[int, float]) -> dict[str, float]:
-    return {str(k): v for k, v in values.items()}
-
-
 def _history_record(job: Job, exit_code: int | None, peak: float | None, now: float) -> dict[str, Any]:
     return {
         "id": job.id,
@@ -522,14 +518,14 @@ def _history_record(job: Job, exit_code: int | None, peak: float | None, now: fl
         "key": job.key,
         "cmd": job.cmd,
         "mem_spec": job.mem_spec,
-        "reserved": _str_keys(job.reserved),
+        "reserved": job.reserved,
         "gpus": job.assigned,
         "submitted": job.submitted,
         "started": job.started_at,
         "ended": now,
         "exit": exit_code,
         "peak": peak,
-        "peak_per_gpu": _str_keys(job.peak) if job.measured else None,
+        "peak_per_gpu": job.peak if job.measured else None,
         "exceeded": bool(job.exceeded) or job.kill,
         "killed": job.kill,
         "shared": job.shared,

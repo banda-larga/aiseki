@@ -26,9 +26,6 @@ class ProcRef:
     pid: int
     start: str
 
-    def to_dict(self) -> dict[str, Any]:
-        return {"pid": self.pid, "start": self.start}
-
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> ProcRef | None:
         return cls(int(data["pid"]), str(data["start"])) if data else None

@@ -78,13 +78,8 @@ class Job:
         return self.state in (State.ADMITTED, State.RUNNING)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["state"] = self.state.value
-        data["supervisor"] = self.supervisor.to_dict() if self.supervisor else None
-        data["root"] = self.root.to_dict() if self.root else None
-        for key in ("reserved", "usage", "peak"):
-            data[key] = {str(k): v for k, v in getattr(self, key).items()}
-        return data
+        """JSON-ready (JSON turns the integer GPU keys into strings; :meth:`from_dict` turns them back)."""
+        return {**asdict(self), "state": self.state.value}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:

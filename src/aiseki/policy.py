@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from aiseki.backends import Snapshot
 from aiseki.jobs import Job, State
@@ -61,7 +61,7 @@ class GpuView:
     """Why no new job may start here, if so."""
 
     def to_dict(self) -> dict[str, object]:
-        return dict(self.__dict__)
+        return asdict(self)
 
 
 @dataclass
