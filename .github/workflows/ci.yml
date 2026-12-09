@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:  # a new push supersedes the runs of the previous one
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
