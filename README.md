@@ -101,8 +101,8 @@ see everyone else's as outside usage, so nobody is over-committed.
 
 A shared GPU box rarely runs one job per GPU: an 80 GB card fits a training run, two evals and a colleague's notebook.
 Splitting it by hand means guessing reservations, polling `nvidia-smi`, and losing races when two people start at the
-same moment. Existing tools hand out whole GPUs, need a daemon or an admin, or count "slots" that know nothing about
-memory (see [Compared with](#compared-with)). aiseki does one thing: it admits a job when its memory fits next to what
+same moment. The established tools hand out whole GPUs, need a daemon or an admin, or count "slots" that know nothing
+about memory; the few that do look at memory are young (see [Compared with](#compared-with)). aiseki does one thing: it admits a job when its memory fits next to what
 is **really** in use, and keeps doing that fairly for many jobs on one machine.
 
 ## How it works
@@ -120,7 +120,8 @@ is **really** in use, and keeps doing that fairly for many jobs on one machine.
   query the GPU only when it is their turn.
 - **Admission against real usage**, per GPU: `ours + outside + margin + request <= total`. A job counts for its
   reservation, or for its actual usage if it uses more; *outside* is everything else the driver reports: other users,
-  unregistered jobs, processes in other containers. Optionally capped by a `budget` for all aiseki jobs together.
+  unregistered jobs, processes in other containers. A visible outside process counts at its peak of the last 10
+  minutes, so a colleague's job that frees memory between two phases is not squeezed out when it grows back. Optionally capped by a `budget` for all aiseki jobs together.
 - **Placement**: best fit (the fullest GPU that still fits), so small jobs pack together and large holes stay free for
   large jobs. `--gpus N` needs N GPUs that fit; `--gpu-ids 0,1` pins. The job gets `CUDA_VISIBLE_DEVICES`.
 - **Fairness**: FIFO with backfill, ordered by priority. A job that has waited longer than `age` (20 min) *holds* its
@@ -145,22 +146,53 @@ Nothing outside the driver can stop a process from allocating GPU memory. aiseki
 | **Inside the job** | `AISEKI_MEM_GIB` and `AISEKI_MEM_FRACTION` (reservation / GPU total) are exported. Pass the fraction to vLLM's `--gpu-memory-utilization` (a per-instance fraction of total memory). In PyTorch, `aiseki.limit_torch_memory()` caps the caching allocator, so overuse becomes an out-of-memory error in your job instead of in someone else's. |
 | **Not enforceable** | A spike shorter than `poll`; memory allocated outside PyTorch's allocator (CUDA context, NCCL, other libraries); anything a job does before it reads the hints. Other users' processes are seen and counted, never touched. |
 
-Hard limits need privileges or special setups: MIG partitions (root), MPS with `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` (only
-one user's MPS server can be active on a GPU, and NVML then attributes all clients' memory to the MPS server), or
-Slurm's shard memory limits (admin, cgroup v2 `dmem`, recent kernel and driver).
+Hard limits need something below aiseki:
+
+- **[HAMi-core](https://github.com/Project-HAMi/HAMi-core)** (`libvgpu.so`) enforces a per-process memory limit
+  without root by intercepting CUDA driver calls through `LD_PRELOAD` (`CUDA_DEVICE_MEMORY_LIMIT`). It is not built
+  into aiseki: there are no binary releases (you build it against your CUDA toolkit), its accounting has open issues
+  with vLLM and CUDA graphs, it reports a smaller GPU to the job, and it writes to fixed paths under `/tmp`. To use
+  it, wrap the job's command: set `LD_PRELOAD`, `CUDA_DEVICE_MEMORY_LIMIT` from `AISEKI_MEM_GIB`, and a
+  `CUDA_DEVICE_MEMORY_SHARED_CACHE` file per job (jobs with different limits must not share one). This combination
+  has not been tested with aiseki.
+- **MPS** memory limits (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`) are not a good fit for a shared box: only one user's MPS
+  server can be active on a GPU at a time, NVML then attributes every client's memory to the MPS server (so per-job
+  accounting stops working), and the hard limits of newer MPS versions need root.
+- **MIG** partitions (root, data-center GPUs) and Slurm's shard memory limits (admin) are real isolation.
 
 ## Compared with
 
-| tool | packs jobs by memory | sees other users' memory | daemon / admin | notes |
-|---|---|---|---|---|
-| **aiseki** | yes, per GPU | yes (NVML) | neither | aging, measured reservations, exceed actions, Python API |
-| [task-spooler](https://github.com/justanhduc/task-spooler) (GPU fork) | no: a GPU is free when >90% of its memory is free; one ts job per GPU unless pinned by hand | through that threshold | per-user server process | mature general queue for CPU and GPU jobs |
-| [pueue](https://github.com/Nukesor/pueue) | no GPU notion (N parallel tasks per group) | no | daemon (`pueued`) | excellent general task queue |
-| [simple_gpu_scheduler](https://github.com/ExpectationMax/simple_gpu_scheduler) | no: one job per listed GPU | no | none | minimal; reads commands from stdin |
-| [Ray](https://docs.ray.io/en/latest/ray-core/scheduling/accelerators.html) fractional GPUs | logically (`num_gpus=0.5`) | no | Ray runtime | Ray does not limit memory: "make sure that individual tasks don't use more than their share" |
-| [Slurm](https://slurm.schedmd.com/gres.html) `gres/shard` | shares a GPU by count | owns the node | admin | no memory fence by default; an opt-in limit needs cgroup v2 `dmem` |
-| [K8s time-slicing](https://github.com/NVIDIA/k8s-device-plugin) | shares by replicas | owns the node | cluster admin | "nothing special is done to isolate workloads" |
-| [MIG](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/) | hardware partitions | n/a | root | real isolation; data-center GPUs (A100, H100, ...), fixed profiles |
+Checked against each project's README and code in December 2026. Queues for one machine:
+
+| tool | admits by declared memory against real usage | other users' processes | several jobs per GPU | multi-GPU jobs | no starvation | daemon / root |
+|---|---|---|---|---|---|---|
+| **aiseki** | yes | counted (at their recent peak) | yes, best fit | yes | aging, with a tested bound | neither |
+| [task-spooler](https://github.com/justanhduc/task-spooler) (GPU fork) | no: a GPU is free when >90% of its memory is free | through that threshold | no ([#11](https://github.com/justanhduc/task-spooler/issues/11#issuecomment-1232685582), [#59](https://github.com/justanhduc/task-spooler/issues/59)) | yes | FIFO | per-user server |
+| [pueue](https://github.com/Nukesor/pueue) | no GPU notion (N parallel tasks per group) | no | by task count | no | groups, priorities | daemon |
+| [simple_gpu_scheduler](https://github.com/ExpectationMax/simple_gpu_scheduler) | no: one job per listed GPU ([#7](https://github.com/ExpectationMax/simple_gpu_scheduler/issues/7) asks for memory) | no | no | no | FIFO | none |
+| [gflow](https://github.com/AndPuQing/gflow) | `--shared --gpu-memory`: declared sums only | a GPU with any foreign process is not used | in shared mode | yes | priorities, fair share | user daemon |
+| [gpusched](https://github.com/ceruleane/gpusched) | yes | counted at their observed peak (aiseki borrowed this) | yes | yes | "no aging policy": large jobs can starve | foreground process |
+| [Skytlz/gpuq](https://github.com/Skytlz/gpuq) | yes | counted | yes | no (one GPU) | priorities, backfill | none |
+| [Danesed/gpuq](https://github.com/Danesed/gpuq) | yes (free memory) | counted | yes | yes | anti-starvation barrier | systemd daemon (root) or a private background scheduler |
+
+GPU *selection* helpers ([GPUtil](https://github.com/anderskm/gputil), [nvitop](https://github.com/XuehaiPan/nvitop)'s
+`select_devices`) pick a free GPU at start-up but keep no queue or reservations, so two jobs starting together race.
+
+Cluster schedulers and GPU sharing:
+
+| tool | what it does about GPU memory | needs |
+|---|---|---|
+| [Slurm](https://slurm.schedmd.com/gres.html) `gres/shard` | shares a GPU by count; no memory fence by default (opt-in limit through cgroup v2 `dmem`) | admin |
+| [Ray](https://docs.ray.io/en/latest/ray-core/scheduling/accelerators.html) / [SkyPilot](https://docs.skypilot.ai/en/latest/compute/gpus.html) fractional GPUs | logical fractions; the user must keep each task within its share | Ray runtime / API server |
+| [ClearML agent](https://clear.ml/docs/latest/docs/clearml_agent/clearml_agent_fractional_gpus), dstack, Determined, W&B Launch, submitit | whole GPUs in the open-source versions | servers, Docker |
+| [gpushare-scheduler-extender](https://github.com/AliyunContainerService/gpushare-scheduler-extender), [HAMi](https://github.com/Project-HAMi/HAMi), KAI, Volcano, Koordinator | schedule pods by GPU memory (only the pods they placed) | Kubernetes |
+| [MIG](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/) | hardware partitions with real isolation | root; data-center GPUs |
+
+**Verdict.** The idea is not new: tools that admit by memory next to other users' processes exist, mostly appeared in
+2026 and are young (0-3 stars at the time of writing). The established queues either do not look at memory or refuse
+GPUs that other people use. aiseki's combination: no daemon and no root, several GPUs, an aging guarantee that a
+test checks, measured reservations, detection of jobs that outgrow their reservation, and a Python API that can
+reserve memory for the calling process itself (for libraries that start an inference engine in-process).
 
 ## Python API
 
@@ -212,6 +244,7 @@ Zero config is the default. Settings shared by everyone using a home live in `<h
 | `budget` | none | at most this much reserved by aiseki jobs per GPU |
 | `gpus` | all | GPU indices aiseki may use, e.g. `0,1` |
 | `on_exceed` | block | `warn`, `block` or `kill` |
+| `hold` | 10m | a process outside aiseki counts at its highest usage of the last `hold` (0: current usage) |
 | `tolerance` | 0.5G | usage this much over the reservation is not "over" |
 | `grace` | 30s | SIGTERM to SIGKILL |
 | `auto_margin`, `auto_extra` | 0.10, 1G | `--mem auto` = peak × (1 + auto_margin) + auto_extra |

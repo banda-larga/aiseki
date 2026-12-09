@@ -14,9 +14,10 @@ import os
 import signal
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,7 @@ class Scheduler:
         self._prune(state, now)
         jobs = list(state.jobs.values())
         owners = self._owners(snapshot, [j for j in jobs if j.active])
+        snapshot = self._hold_outside_peaks(state, snapshot, owners, now)
         result = plan(jobs, snapshot, owners, self.settings, now)
         state.pass_time = now
         state.view = {
@@ -145,6 +147,39 @@ class Scheduler:
             job.hold = targets
         for job_id, reason in result.reasons.items():
             state.jobs[job_id].reason = reason
+
+    def _hold_outside_peaks(
+        self, state: LedgerState, snapshot: Snapshot, owners: dict[int, int], now: float
+    ) -> Snapshot:
+        """Count each visible outside process at its peak of the last ``hold`` seconds instead of its current usage.
+
+        The extra memory is added to the GPU's ``used`` as well, so the accounting stays consistent.
+        """
+        outside = [(p, p.mem) for p in snapshot.processes if owners.get(p.pid) == OUTSIDE and p.mem is not None]
+        tokens = procs.start_tokens(sorted({p.pid for p, _ in outside}))
+        held: dict[str, dict[str, Any]] = {}
+        for proc, mem in outside:
+            key, token = f"{proc.pid}:{proc.gpu}", tokens.get(proc.pid, "")
+            entry = state.held.get(key)
+            if (
+                entry is None
+                or entry["start"] != token
+                or now - entry["time"] > self.settings.hold
+                or mem >= entry["mem"]
+            ):
+                entry = {"start": token, "mem": mem, "time": now}
+            held[key] = entry
+        state.held = held  # processes that left the GPU are forgotten
+        extra: dict[int, float] = defaultdict(float)
+        processes = []
+        for proc in snapshot.processes:
+            entry = held.get(f"{proc.pid}:{proc.gpu}")
+            if entry is not None and proc.mem is not None:
+                extra[proc.gpu] += entry["mem"] - proc.mem
+                proc = replace(proc, mem=entry["mem"])
+            processes.append(proc)
+        gpus = tuple(replace(g, used=min(g.total, g.used + extra[g.index])) for g in snapshot.gpus)
+        return replace(snapshot, gpus=gpus, processes=tuple(processes))
 
     def _record_usage(self, job: Job, result: Plan) -> None:
         job.usage = result.usage.get(job.id, {})

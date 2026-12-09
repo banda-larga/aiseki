@@ -34,6 +34,8 @@ class LedgerState:
     """When the last scheduling pass ran (its GPU snapshot is ``view``)."""
     view: dict[str, Any] = field(default_factory=dict)
     """The last pass's per-GPU accounting, for ``status``."""
+    held: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Outside processes counted at a recent peak: ``"<pid>:<gpu>"`` -> start token, GiB, when the peak was seen."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,6 +44,7 @@ class LedgerState:
             "pass_time": self.pass_time,
             "jobs": {str(i): job.to_dict() for i, job in sorted(self.jobs.items())},
             "view": self.view,
+            "held": self.held,
         }
 
     @classmethod
@@ -53,6 +56,7 @@ class LedgerState:
             jobs={int(k): Job.from_dict(v) for k, v in data.get("jobs", {}).items()},
             pass_time=float(data.get("pass_time", 0.0)),
             view=data.get("view", {}),
+            held=data.get("held", {}),
         )
 
 

@@ -43,6 +43,9 @@ class Settings:
     """GPU indices aiseki may use (None: all)."""
     on_exceed: str = "block"
     """What happens when a job uses more than it reserved: warn, block (no new jobs on that GPU), kill."""
+    hold: float = 600.0
+    """A process outside aiseki counts at the highest usage seen in the last ``hold`` seconds (0: current usage),
+    so a colleague's job that frees memory between phases is not squeezed out when it grows back."""
     tolerance: float = 0.5
     """Usage above the reservation by at most this much does not count as exceeding it."""
     grace: float = 30.0
@@ -88,6 +91,7 @@ _PARSERS: dict[str, Callable[[Any], Any]] = {
     "budget": parse_mem,
     "gpus": _gpu_list,
     "on_exceed": str,
+    "hold": parse_duration,
     "tolerance": lambda v: parse_mem(v, allow_zero=True),
     "grace": parse_duration,
     "auto_margin": float,

@@ -507,3 +507,19 @@ def test_a_detached_job_survives_a_submitter_that_died_before_reading_its_id(mac
     wait_until(done.exists, timeout=30)
     wait_until(lambda: not sched.ledger.read().jobs)
     assert sched.ledger.read_history()[-1]["exit"] == 0
+
+
+@pytest.mark.parametrize(("hold", "counted"), [(600.0, 20.0), (0.0, 5.0)])
+def test_outside_processes_count_at_their_recent_peak(machine, hold: float, counted: float) -> None:
+    """A colleague's job that freed memory between two phases keeps its peak reserved for ``hold`` seconds."""
+    m: Machine = machine([24])
+    sched = m.scheduler(hold=hold)
+    m.outside([{"gpu": 0, "mem": 20, "pid": os.getpid()}])
+    sched.refresh(force=True)
+    m.outside([{"gpu": 0, "mem": 5, "pid": os.getpid()}])
+    sched.refresh(force=True)
+    gpu = sched.status(refresh=False).gpus[0]
+    assert gpu["outside"] == counted and gpu["free"] == 24 - counted
+    m.outside([])
+    sched.refresh(force=True)
+    assert sched.status(refresh=False).gpus[0]["outside"] == 0  # gone from the GPU: forgotten
