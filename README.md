@@ -1,0 +1,282 @@
+# aiseki
+
+*相席 (aiseki): sharing a table with strangers when the restaurant is full.* Your jobs share the GPU with other
+people's processes, each keeping its own space.
+
+**Queue GPU jobs on a shared machine and run as many at once as fit in GPU memory.**
+No daemon, no root, no config. It counts the memory your colleagues' processes really use.
+
+```bash
+uvx aiseki run --mem 30G -- python train.py --lr 1e-5    # waits until 30 GiB fit, runs, releases
+uvx aiseki status                                        # GPUs, jobs, and why each waiting job waits
+```
+
+Until the first PyPI release, use the GitHub source:
+
+```bash
+uvx --from git+https://github.com/banda-larga/aiseki aiseki status
+uv tool install git+https://github.com/banda-larga/aiseki     # or: pip install git+https://github.com/banda-larga/aiseki
+```
+
+While the repository is private, git needs credentials: `gh auth setup-git` once, or for one command
+`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!gh auth git-credential' uvx --from git+https://...`.
+
+## 30-second tour
+
+```bash
+aiseki run --mem 30G -- python train.py                  # block until done; the exit code is the job's
+aiseki run -d --mem 30G -- python train.py               # queue in the background, print the job id
+aiseki run -d --gpus 2 --mem 40G -- torchrun --nproc-per-node 2 train.py
+aiseki run -d --mem auto --name sft -- python train.py   # reserve the peak measured on earlier runs
+aiseki run -d --exclusive --mem 20G -- python bench.py   # no other job of ours on its GPU: clean timings
+aiseki submit jobs.txt                                   # many jobs, one per line: [options] command
+aiseki status                                            # or: aiseki st
+aiseki logs -f 12  |  aiseki cancel 12  |  aiseki wait 12  |  aiseki history  |  aiseki peaks
+```
+
+```text
+$ aiseki status
+GPU  NAME            TOTAL  USED   OURS  OUTSIDE  FREE   PROCS  NOTE
+0    A100 80GB PCIe  80G    57.5G  52G   9.1G     16.9G  4
+1    A100 80GB PCIe  80G    21.3G  22G   1G       55G    2
+
+ID  NAME  STATE    GPUS  MEM  USED   PEAK   TIME   NOTE
+12  sft   running  0     30G  28.1G  29.4G  1h02m
+13  eval  running  0,1   22G  20.3G  21G    12m
+14  big   waiting  -     70G  -      -      21m    holding GPU 1 (waited past age); needs 70G on 1 GPU; most free: GPU1 55G
+(nvml, 1s ago; MEM/USED/PEAK are GiB per GPU)
+```
+
+(The layout is real; the numbers are an illustration.)
+
+## Recipes
+
+**A sweep before going home.** Queue it all; jobs pack as densely as memory allows, small ones backfill around big
+ones, and no job waits more than `age` (20 min) plus the runs already going when it aged. Jobs keep running after
+you log out (on systemd machines with `KillUserProcesses=yes`, run `loginctl enable-linger` once, as for tmux).
+
+```bash
+for lr in 1e-5 3e-5 1e-4; do for seed in 1 2 3; do
+  aiseki run -d --mem 30G --name "sft-lr$lr-s$seed" -- python train.py --lr $lr --seed $seed
+done; done
+aiseki status            # in the morning: what ran, what waits and why
+aiseki history           # exit codes, peak memory, runs that shared their GPU
+aiseki retry 17 23       # queue failed runs again (same options, current environment)
+```
+
+**Training plus an inference server or eval next to it.** Give the server its reservation as its memory fraction
+(vLLM's `--gpu-memory-utilization` is per instance):
+
+```bash
+aiseki run -d --mem 20G --name vllm -- sh -c 'vllm serve my-model --gpu-memory-utilization $AISEKI_MEM_FRACTION'
+```
+
+**A job whose memory you do not know.** `--mem auto` (the default) gives it a whole GPU the first time and records
+its peak; later runs with the same `--name` reserve that peak plus a margin (`aiseki peaks` lists them). A job that
+grows past its reservation is flagged in `status` and, by default, no new job starts on its GPU until it is back
+under (`--on-exceed kill` stops it instead).
+
+**A clean benchmark.** `aiseki run --exclusive --mem 20G -- python bench.py` waits for a GPU with no other aiseki
+job and keeps others off it; `history` says whether any outside process shared the GPU during the run. Pin with
+`--gpu-ids 1` (a `CUDA_VISIBLE_DEVICES=1` in your shell does the same).
+
+**One 24 GB card you also use interactively.** Your notebook's memory counts as outside usage, so queued jobs only
+start when they fit next to it; `aiseki config budget 16G` keeps 8 GB for you whatever the queue holds.
+
+**From Python or a notebook.** See [Python API](#python-api). In a notebook prefer `submit` + `wait`: `run` blocks.
+
+**Agents and CI.** `aiseki run -d --unique --name nightly-eval -- ...` prints the id of the job already queued
+under that name instead of queueing it twice; `aiseki wait --timeout 2h ID` exits with the job's code (124 on
+timeout); `aiseki status --json` and `aiseki history --json` are machine-readable. See [Exit codes](#exit-codes).
+
+**A box shared by several people.** Point everyone's `AISEKI_HOME` to one group-writable directory on a local disk
+(e.g. `mkdir -m 2775 /data/aiseki && chgrp ml /data/aiseki`): `status` then shows a USER column, and
+`aiseki status -v` lists who else holds GPU memory outside aiseki. Without a shared home, each person's jobs still
+see everyone else's as outside usage, so nobody is over-committed.
+
+**Notifications.** Chain them: `aiseki wait 12; notify-send "job 12 done"`, or inside the job:
+`aiseki run -d -- sh -c 'python train.py; curl -d "done: $?" https://ntfy.sh/my-topic'`.
+
+## Why
+
+A shared GPU box rarely runs one job per GPU: an 80 GB card fits a training run, two evals and a colleague's notebook.
+Splitting it by hand means guessing reservations, polling `nvidia-smi`, and losing races when two people start at the
+same moment. Existing tools hand out whole GPUs, need a daemon or an admin, or count "slots" that know nothing about
+memory (see [Compared with](#compared-with)). aiseki does one thing: it admits a job when its memory fits next to what
+is **really** in use, and keeps doing that fairly for many jobs on one machine.
+
+## How it works
+
+- **Ledger, no daemon.** Jobs register in a JSON ledger guarded by `flock` (`~/.local/state/aiseki/`). Writes are
+  atomic (temporary file, fsync, rename); locks die with their holder, so `kill -9` never wedges the queue, and dead
+  jobs are pruned (process identity includes the start time, so a reused PID is not mistaken for a live job).
+- **One supervisor per job.** `aiseki run` itself (or, with `-d`, a small background process) waits for admission,
+  starts the command in its own session, watches it, forwards SIGTERM / SIGINT / SIGHUP, stops leftover processes of
+  the job when its main process exits, and releases the memory. It sleeps on a signal pipe: no busy loop, and a
+  cancelled job is released at once.
+- **One GPU poller.** Whoever finds the last GPU query older than `poll` (2 s) takes a non-blocking lock and runs a
+  scheduling pass for *all* jobs: query NVML once, prune dead jobs, attribute GPU processes to jobs, admit what fits.
+  Submissions and completions force a pass, so a job that fits starts at once. Waiting jobs only read the ledger file.
+- **Admission against real usage**, per GPU: `ours + outside + margin + request <= total`. A job counts for its
+  reservation, or for its actual usage if it uses more; *outside* is everything else the driver reports: other users,
+  unregistered jobs, processes in other containers. Optionally capped by a `budget` for all aiseki jobs together.
+- **Placement**: best fit (the fullest GPU that still fits), so small jobs pack together and large holes stay free for
+  large jobs. `--gpus N` needs N GPUs that fit; `--gpu-ids 0,1` pins. The job gets `CUDA_VISIBLE_DEVICES`.
+- **Fairness**: FIFO with backfill, ordered by priority. A job that has waited longer than `age` (20 min) *holds* its
+  memory on fixed GPUs: nothing queued after it may take that memory, so those GPUs drain for it, while backfill
+  continues elsewhere. Aged jobs come before any priority. A simulation test (`tests/test_fairness.py`) drives the real
+  policy with a saturating stream of small jobs: with aging, a large job starts within `age` plus the longest running
+  small job; without aging, it never starts.
+- **Measured reservations**: each job's peak memory per GPU is recorded (NVML per-process usage, sampled every
+  `poll`). `--mem auto` reserves the highest peak of the last 3 successful runs with the same `--name` (or the same
+  command line when there is no name) × 1.1 + 1 GiB. The first run takes a whole GPU; `--mem auto:20G` sets a
+  first-run size instead. `auto` is also what you get without `--mem`.
+
+## Enforcement: what is and is not possible without root
+
+Nothing outside the driver can stop a process from allocating GPU memory. aiseki does what a normal user can:
+
+| | |
+|---|---|
+| **Accounted** | A job over its reservation counts for what it really uses, so nobody is admitted into memory it took. |
+| **Detected** | Each pass compares the usage of the job's processes (its process group, session and descendants) with its reservation. |
+| **Acted on** (`--on-exceed`) | `warn`: log it. `block` (default): no new job starts on that GPU while it is over. `kill`: SIGTERM the job, SIGKILL after `grace`. |
+| **Inside the job** | `AISEKI_MEM_GIB` and `AISEKI_MEM_FRACTION` (reservation / GPU total) are exported. Pass the fraction to vLLM's `--gpu-memory-utilization` (a per-instance fraction of total memory). In PyTorch, `aiseki.limit_torch_memory()` caps the caching allocator, so overuse becomes an out-of-memory error in your job instead of in someone else's. |
+| **Not enforceable** | A spike shorter than `poll`; memory allocated outside PyTorch's allocator (CUDA context, NCCL, other libraries); anything a job does before it reads the hints. Other users' processes are seen and counted, never touched. |
+
+Hard limits need privileges or special setups: MIG partitions (root), MPS with `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` (only
+one user's MPS server can be active on a GPU, and NVML then attributes all clients' memory to the MPS server), or
+Slurm's shard memory limits (admin, cgroup v2 `dmem`, recent kernel and driver).
+
+## Compared with
+
+| tool | packs jobs by memory | sees other users' memory | daemon / admin | notes |
+|---|---|---|---|---|
+| **aiseki** | yes, per GPU | yes (NVML) | neither | aging, measured reservations, exceed actions, Python API |
+| [task-spooler](https://github.com/justanhduc/task-spooler) (GPU fork) | no: a GPU is free when >90% of its memory is free; one ts job per GPU unless pinned by hand | through that threshold | per-user server process | mature general queue for CPU and GPU jobs |
+| [pueue](https://github.com/Nukesor/pueue) | no GPU notion (N parallel tasks per group) | no | daemon (`pueued`) | excellent general task queue |
+| [simple_gpu_scheduler](https://github.com/ExpectationMax/simple_gpu_scheduler) | no: one job per listed GPU | no | none | minimal; reads commands from stdin |
+| [Ray](https://docs.ray.io/en/latest/ray-core/scheduling/accelerators.html) fractional GPUs | logically (`num_gpus=0.5`) | no | Ray runtime | Ray does not limit memory: "make sure that individual tasks don't use more than their share" |
+| [Slurm](https://slurm.schedmd.com/gres.html) `gres/shard` | shares a GPU by count | owns the node | admin | no memory fence by default; an opt-in limit needs cgroup v2 `dmem` |
+| [K8s time-slicing](https://github.com/NVIDIA/k8s-device-plugin) | shares by replicas | owns the node | cluster admin | "nothing special is done to isolate workloads" |
+| [MIG](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/) | hardware partitions | n/a | root | real isolation; data-center GPUs (A100, H100, ...), fixed profiles |
+
+## Python API
+
+```python
+from aiseki import Scheduler
+
+sched = Scheduler()  # the same queue as the CLI
+
+# Run a command when it fits (blocks; returns its exit code), or queue it in the background.
+code = sched.run(["python", "train.py"], mem="30G")
+job = sched.submit(["python", "eval.py"], mem="auto", name="eval", priority=5)
+sched.wait(job)
+
+# Reserve memory for this process itself, e.g. before starting vLLM in-process.
+with sched.reserve(mem="20G", name="vllm-eval") as seat:
+    seat.apply_env()  # CUDA_VISIBLE_DEVICES and AISEKI_*, before CUDA starts
+    ...
+
+status = sched.status()  # GPUs, jobs (dataclasses), warnings; status.to_dict() for JSON
+```
+
+Keyword arguments are those of `aiseki.JobSpec` (`mem`, `gpus`, `gpu_ids`, `name`, `priority`, `exclusive`,
+`on_exceed`, `cwd`); `Scheduler(home, **settings)` overrides settings. The GPU backend is a two-member protocol
+(`name`, `snapshot()`, see `aiseki.backends`); pass `gpu_backend=` to use another implementation.
+
+## Queue files
+
+```text
+# jobs.txt: one job per line, options first; "--" before the command is optional
+--name sft-a --mem 30G python train.py --config a.yaml
+--name sft-b --mem 30G python train.py --config b.yaml
+--name eval --mem auto:20G --priority 5 -- python eval.py --ckpt runs/a
+```
+
+`aiseki submit --gpus 1 jobs.txt`: options given on the command line are defaults for every line. Every line is
+checked before any job is queued.
+
+## Settings
+
+Zero config is the default. Settings shared by everyone using a home live in `<home>/config.json`
+(`aiseki config margin 3G`); `AISEKI_<NAME>` environment variables override them for one process.
+
+| setting | default | meaning |
+|---|---|---|
+| `margin` | 2G | kept free on every GPU |
+| `age` | 20m | a job waiting this long holds its memory (0: strict FIFO; very large: throughput first) |
+| `poll` | 2s | seconds between GPU queries (one process queries for everyone) |
+| `budget` | none | at most this much reserved by aiseki jobs per GPU |
+| `gpus` | all | GPU indices aiseki may use, e.g. `0,1` |
+| `on_exceed` | block | `warn`, `block` or `kill` |
+| `tolerance` | 0.5G | usage this much over the reservation is not "over" |
+| `grace` | 30s | SIGTERM to SIGKILL |
+| `auto_margin`, `auto_extra` | 0.10, 1G | `--mem auto` = peak × (1 + auto_margin) + auto_extra |
+| `isolate` | session | jobs start a new session; `group`: only a new process group, in the caller's session |
+| `backend` | auto | NVML, then `nvidia-smi`; `fake:<dir>` simulates GPUs (tests, demos; see `aiseki.fake`) |
+
+The home is `$AISEKI_HOME`, else `$XDG_STATE_HOME/aiseki`, else `~/.local/state/aiseki`: per user and independent of
+how aiseki was installed, so `uvx`, `uv tool` and `pip` installs share one queue. A team can share a queue by pointing
+`AISEKI_HOME` to a group-writable directory on a local disk.
+
+Jobs see `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` (so CUDA numbers GPUs like `nvidia-smi`),
+`AISEKI_JOB_ID`, `AISEKI_JOB_NAME`, `AISEKI_MEM_GIB`, `AISEKI_MEM_FRACTION` and `AISEKI_HOME`.
+
+## Exit codes
+
+| command | exit code |
+|---|---|
+| `run` | the job's exit code; 128+N if it was stopped by signal N; 127 if the command was not found |
+| `wait` | 0 if every job succeeded, else the first failure's code; 1 if a job was cancelled before it started; 124 on `--timeout` |
+| `cancel` | 1 if a job id is unknown |
+| any | 2 for a usage or configuration error (one line on stderr, no traceback) |
+
+## Overhead
+
+aiseki is pure Python with one small pure-Python dependency (`nvidia-ml-py`); nothing is compiled.
+
+| measured | where | value |
+|---|---|---|
+| `aiseki status`, `aiseki --version` (process start to exit) | macOS laptop, Python 3.12 | 40 ms (Python itself: 14 ms) |
+| memory of one job's supervisor process | macOS laptop | 14 MiB RSS |
+| `uvx` from a built wheel, cold cache / warm | macOS laptop | 0.94 s / 0.04 s |
+
+Reproduce on Linux with `python benchmarks/measure.py` (GPU query time, admission latency, supervisor memory and
+CPU while waiting).
+
+## Limits
+
+- One machine. The home must be on a local filesystem (`flock` is unreliable over NFS).
+- NVIDIA GPUs only (NVML or `nvidia-smi`).
+- In containers that hide other PID namespaces, NVML reports memory without usable processes. aiseki then counts
+  `max(our reservations, memory used)` per GPU, which is safe, but it cannot measure per-job usage there (no
+  `--mem auto` learning, no exceed detection, no "shared GPU" flag), and `status` says so.
+- Peaks are sampled every `poll` seconds; a spike between two samples is missed (hence the `auto` margin).
+- Reservations are promises, not limits (see [Enforcement](#enforcement-what-is-and-is-not-possible-without-root)). A
+  job that grows past its reservation is counted, flagged and, if you choose, stopped; its memory is taken until then.
+- `kill -9` of a job's aiseki process leaves the job running; its reservation stays until the job ends (`status`
+  marks it orphan; `aiseki cancel` signals the job's process group directly).
+- When the main process of a job exits, the rest of its process group is stopped too (like Slurm ending a job step).
+- Different Unix users sharing one home see and respect each other's reservations but cannot cancel each other's
+  jobs. The file permissions of a shared home are tested; a run with several real accounts has not been.
+- No per-user fairness or quotas yet: the queue is one FIFO with priorities and aging for everyone; `budget` caps
+  all aiseki jobs together. No runtime estimates, so no "queue done at" prediction.
+- MIG instances are not scheduled; GPU indices follow `nvidia-smi`, and a `CUDA_VISIBLE_DEVICES` given as UUIDs is
+  refused (use `--gpu-ids`).
+- Step times are comparable only when the GPU was not shared: `history` marks runs that had company on their GPU, and
+  `--exclusive` keeps other aiseki jobs away (it cannot keep colleagues away).
+
+## Development
+
+```bash
+uv sync
+uv run pytest                                          # CPU only: real processes on a simulated GPU machine
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+AISEKI_GPU_TESTS=1 uv run pytest tests/test_gpu.py    # on a GPU: at most 4 GiB of GPU 0; needs PyTorch
+python benchmarks/measure.py                           # overhead on this machine (Linux)
+```
+
+## License
+
+Apache-2.0

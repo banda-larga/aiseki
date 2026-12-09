@@ -1,0 +1,57 @@
+[project]
+name = "aiseki"
+version = "0.1.0"
+description = "Queue GPU jobs on a shared machine and run as many at once as fit in GPU memory. No daemon, no root."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Edoardo Federici" }]
+requires-python = ">=3.10"
+dependencies = ["nvidia-ml-py>=12.535"]
+keywords = ["gpu", "scheduler", "queue", "cuda", "nvml", "vram", "deep-learning", "shared"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/banda-larga/aiseki"
+
+[project.scripts]
+aiseki = "aiseki:main"
+
+[build-system]
+requires = ["uv_build>=0.11.26,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src/aiseki"]
+
+[[tool.mypy.overrides]]
+module = ["pynvml", "torch"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs a real NVIDIA GPU (run with AISEKI_GPU_TESTS=1)"]

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  test:
+    # CPU only: a simulated GPU machine (fake backend) drives real processes through the scheduler.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - run: uv run --python ${{ matrix.python }} pytest -q
+        env:
+          AISEKI_TEST_CONCURRENCY: "64"
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build
+      - name: the wheel runs through uvx
+        run: |
+          uvx --from dist/*.whl aiseki --version
+          mkdir -p /tmp/machine/procs
+          echo '{"gpus": [{"total": 24}]}' > /tmp/machine/gpus.json
+          export AISEKI_BACKEND=fake:/tmp/machine AISEKI_HOME=/tmp/aiseki-home
+          uvx --from dist/*.whl aiseki run --mem 1G -- echo hello
+          uvx --from dist/*.whl aiseki history
