@@ -50,9 +50,9 @@ class FakeBackend:
         hide = bool(spec.get("hide_pids", False))
         totals = [float(g["total"]) for g in spec["gpus"]]
         used = [float(g.get("base", 0.0)) for g in spec["gpus"]]
-        holders: list[tuple[int | None, int, float]] = []  # (pid, gpu, GiB)
-        for entry in self._load("outside.json") or []:
-            holders.append((entry.get("pid"), int(entry["gpu"]), float(entry["mem"])))
+        holders: list[tuple[int | None, int, float]] = [  # (pid, gpu, GiB)
+            (entry.get("pid"), int(entry["gpu"]), float(entry["mem"])) for entry in self._load("outside.json") or []
+        ]
         for path in sorted(self.dir.glob("procs/*.json")):
             data = self._load(f"procs/{path.name}")
             if path.stem.isdigit() and pid_exists(int(path.stem)) and isinstance(data, dict):

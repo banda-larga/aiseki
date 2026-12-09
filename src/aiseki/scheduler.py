@@ -176,8 +176,9 @@ class Scheduler:
             entry = held.get(f"{proc.pid}:{proc.gpu}")
             if entry is not None and proc.mem is not None:
                 extra[proc.gpu] += entry["mem"] - proc.mem
-                proc = replace(proc, mem=entry["mem"])
-            processes.append(proc)
+                processes.append(replace(proc, mem=entry["mem"]))
+            else:
+                processes.append(proc)
         gpus = tuple(replace(g, used=min(g.total, g.used + extra[g.index])) for g in snapshot.gpus)
         return replace(snapshot, gpus=gpus, processes=tuple(processes))
 

@@ -89,7 +89,7 @@ def test_over_reservation_is_detected_and_killed(sched: Scheduler) -> None:
     assert record["killed"] and record["peak"] > 2.0
 
 
-def test_limit_torch_memory_turns_overuse_into_an_oom_inside_the_job(sched: Scheduler, tmp_path: Path) -> None:
+def test_limit_torch_memory_turns_overuse_into_an_oom_inside_the_job(sched: Scheduler) -> None:
     code = sched.run(hold(2.5, 1, limit=True), mem="2G", name="gpu-limited", on_exceed="warn")
     assert code == 1  # torch.OutOfMemoryError
     record = sched.ledger.read_history()[-1]

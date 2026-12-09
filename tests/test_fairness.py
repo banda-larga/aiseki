@@ -37,7 +37,7 @@ def simulate(seed: int, age: float, gpus: int, big_gpus: int, horizon: float = 3
     big_id, big_submit = 1, 100.0
     next_id, next_arrival = 2, 0.0
     big_start = None
-    max_committed = {g: 0.0 for g in range(gpus)}
+    max_committed = dict.fromkeys(range(gpus), 0.0)
     t = 0.0
     while t < horizon and big_start is None:
         for job_id in [j for j, end in ends.items() if end <= t]:

@@ -24,7 +24,7 @@ def test_parse_mem(text: str, gib: float) -> None:
 
 @pytest.mark.parametrize("text", ["", "abc", "-1G", "0", "1X", "nanG"])
 def test_parse_mem_rejects(text: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="memory size"):
         parse_mem(text)
 
 
@@ -41,7 +41,7 @@ def test_parse_duration(text: str, seconds: float) -> None:
 
 @pytest.mark.parametrize("text", ["", "m", "1x", "1h-2m"])
 def test_parse_duration_rejects(text: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="duration"):
         parse_duration(text)
 
 

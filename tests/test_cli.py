@@ -8,6 +8,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from conftest import Machine
 
 from aiseki.cli import main
@@ -106,12 +107,9 @@ def test_auto_backend_reports_every_reason(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setitem(sys.modules, "pynvml", None)  # as if nvidia-ml-py were not installed
     monkeypatch.setenv("PATH", str(tmp_path))
-    try:
+    with pytest.raises(BackendError) as exc:
         open_backend("auto")
-    except BackendError as exc:
-        assert str(exc) == "no GPU backend available (nvidia-ml-py is not installed; nvidia-smi not found on PATH)"
-    else:
-        raise AssertionError("expected BackendError")
+    assert str(exc.value) == "no GPU backend available (nvidia-ml-py is not installed; nvidia-smi not found on PATH)"
 
 
 def test_display_names() -> None:

@@ -249,7 +249,7 @@ def _place(job: Job, fits: list[int], free: dict[int, float]) -> Admission:
         return Admission(sorted(chosen), {g: math.floor(free[g] * 4) / 4 for g in sorted(chosen)})
     mem = job.mem
     chosen = sorted(fits, key=lambda g: (free[g] - mem, g))[: job.gpus]
-    return Admission(sorted(chosen), {g: mem for g in sorted(chosen)})
+    return Admission(sorted(chosen), dict.fromkeys(sorted(chosen), mem))
 
 
 def _hold_targets(job: Job, allowed: list[int], free: dict[int, float], occupied: set[int]) -> list[int]:

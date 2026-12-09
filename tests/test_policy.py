@@ -23,7 +23,7 @@ def job(id: int, mem: float | None, state: State = State.WAITING, **kw: Any) -> 
 
 
 def running(id: int, mem: float, gpus: list[int], **kw: Any) -> Job:
-    return job(id, mem, State.RUNNING, assigned=gpus, reserved={g: mem for g in gpus}, **kw)
+    return job(id, mem, State.RUNNING, assigned=gpus, reserved=dict.fromkeys(gpus, mem), **kw)
 
 
 def snap(
