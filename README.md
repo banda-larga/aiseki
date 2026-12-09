@@ -116,7 +116,8 @@ is **really** in use, and keeps doing that fairly for many jobs on one machine.
   cancelled job is released at once.
 - **One GPU poller.** Whoever finds the last GPU query older than `poll` (2 s) takes a non-blocking lock and runs a
   scheduling pass for *all* jobs: query NVML once, prune dead jobs, attribute GPU processes to jobs, admit what fits.
-  Submissions and completions force a pass, so a job that fits starts at once. Waiting jobs only read the ledger file.
+  Submissions and completions force a pass, so a job that fits starts at once. Waiting jobs read the ledger file and
+  query the GPU only when it is their turn.
 - **Admission against real usage**, per GPU: `ours + outside + margin + request <= total`. A job counts for its
   reservation, or for its actual usage if it uses more; *outside* is everything else the driver reports: other users,
   unregistered jobs, processes in other containers. Optionally capped by a `budget` for all aiseki jobs together.
@@ -182,7 +183,8 @@ status = sched.status()  # GPUs, jobs (dataclasses), warnings; status.to_dict() 
 ```
 
 Keyword arguments are those of `aiseki.JobSpec` (`mem`, `gpus`, `gpu_ids`, `name`, `priority`, `exclusive`,
-`on_exceed`, `cwd`); `Scheduler(home, **settings)` overrides settings. The GPU backend is a two-member protocol
+`on_exceed`, `cwd`), plus `unique=True` for idempotent submissions; `wait(job, timeout=...)` raises `TimeoutError`;
+`retry(job)` queues a finished job again. `Scheduler(home, **settings)` overrides settings. The GPU backend is a two-member protocol
 (`name`, `snapshot()`, see `aiseki.backends`); pass `gpu_backend=` to use another implementation.
 
 ## Queue files
@@ -258,6 +260,8 @@ CPU while waiting).
 - `kill -9` of a job's aiseki process leaves the job running; its reservation stays until the job ends (`status`
   marks it orphan; `aiseki cancel` signals the job's process group directly).
 - When the main process of a job exits, the rest of its process group is stopped too (like Slurm ending a job step).
+- Nesting double counts: a job running under aiseki that reserves again (`aiseki run` or `reserve()` inside it)
+  holds both reservations. Reserve the memory in one place.
 - Different Unix users sharing one home see and respect each other's reservations but cannot cancel each other's
   jobs. The file permissions of a shared home are tested; a run with several real accounts has not been.
 - No per-user fairness or quotas yet: the queue is one FIFO with priorities and aging for everyone; `budget` caps
