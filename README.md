@@ -11,15 +11,11 @@ uvx aiseki run --mem 30G -- python train.py --lr 1e-5    # waits until 30 GiB fi
 uvx aiseki status                                        # GPUs, jobs, and why each waiting job waits
 ```
 
-Until the first PyPI release, use the GitHub source:
+Install it to keep the `aiseki` command around (`uvx` needs no install):
 
 ```bash
-uvx --from git+https://github.com/banda-larga/aiseki aiseki status
-uv tool install git+https://github.com/banda-larga/aiseki     # or: pip install git+https://github.com/banda-larga/aiseki
+uv tool install aiseki          # or: pip install aiseki
 ```
-
-While the repository is private, git needs credentials: `gh auth setup-git` once, or for one command
-`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!gh auth git-credential' uvx --from git+https://...`.
 
 ## 30-second tour
 
