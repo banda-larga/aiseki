@@ -483,3 +483,27 @@ def test_cuda_visible_devices_of_the_submitter_restricts_the_job(machine, tmp_pa
         text=True,
     )
     assert bad.returncode == 2 and "CUDA_VISIBLE_DEVICES='GPU-1234' is not a comma-separated list" in bad.stderr
+
+
+def test_a_detached_job_survives_a_submitter_that_died_before_reading_its_id(machine, tmp_path: Path) -> None:
+    """Ctrl-C or a dropped SSH session right after submitting: the reply pipe is broken, the job must still run."""
+    from dataclasses import asdict
+
+    from aiseki.spec import JobSpec
+
+    m: Machine = machine([24])
+    sched = m.scheduler()
+    done = tmp_path / "done"
+    spec = JobSpec(cmd=[sys.executable, "-c", f"open({str(done)!r}, 'w').write('ok')"], mem="1G")
+    request = {"home": str(m.home), "settings": asdict(sched.settings), "spec": spec.to_dict(), "unique": False}
+    supervisor = subprocess.Popen(
+        [sys.executable, "-m", "aiseki.supervisor"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert supervisor.stdin is not None and supervisor.stdout is not None
+    supervisor.stdout.close()  # the submitter is gone before the reply
+    supervisor.stdin.write(json.dumps(request))
+    supervisor.stdin.close()
+    supervisor.wait()
+    wait_until(done.exists, timeout=30)
+    wait_until(lambda: not sched.ledger.read().jobs)
+    assert sched.ledger.read_history()[-1]["exit"] == 0

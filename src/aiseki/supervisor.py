@@ -324,14 +324,14 @@ def _detached_main() -> int:
     try:
         job = sched.register(spec, procs.current(), unique=request["unique"])
     except DuplicateJob as duplicate:
-        print(json.dumps({"id": duplicate.job_id}), flush=True)
+        _reply({"id": duplicate.job_id})
         return 0
     except (ValueError, BackendError, OSError) as exc:
-        print(json.dumps({"error": str(exc)}), flush=True)
+        _reply({"error": str(exc)})
         return 2
     log = sched.ledger.log_path(job.id)
     sched.set_log(job.id, str(log))
-    print(json.dumps({"id": job.id}), flush=True)
+    _reply({"id": job.id})
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
@@ -341,6 +341,12 @@ def _detached_main() -> int:
     os.close(devnull)
     print(f"command: {shlex.join(job.cmd)}", flush=True)
     return Supervisor(sched, job, out=sys.stdout).run()
+
+
+def _reply(message: dict[str, Any]) -> None:
+    """Tell the submitter the outcome. It may be gone already (Ctrl-C, a dropped SSH session): the job goes on."""
+    with suppress(BrokenPipeError):
+        print(json.dumps(message), flush=True)
 
 
 # -- in-process reservations --------------------------------------------------------------------------------------
