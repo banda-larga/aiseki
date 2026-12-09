@@ -275,7 +275,7 @@ aiseki is pure Python with one small pure-Python dependency (`nvidia-ml-py`); no
 | measured | Linux server | macOS laptop |
 |---|---|---|
 | GPU query (NVML; `nvidia-smi` instead: 36 ms) | 0.1 ms | - |
-| `aiseki --version` / `aiseki status` / `status` with a GPU query, start to exit | 58 / 60 / 113 ms | 40 / 40 / 40 ms |
+| `aiseki --version` / `aiseki status` / `status` with a GPU query, start to exit | 58 / 60 / 113 ms | 40 / 40 / - ms (no GPU) |
 | `aiseki run --mem 0.5G -- true`, start to exit; queueing to start | 119 ms; under 0.1 s | - |
 | memory of a job's supervisor process, without / with NVML loaded | 17 / 39 MiB | 14 MiB |
 | CPU of a supervisor while its job runs / while it waits (20 waiting) | 0.07% / 0.16-0.27% | - |
