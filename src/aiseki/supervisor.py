@@ -37,6 +37,8 @@ logger = logging.getLogger("aiseki")
 WAIT_REPORT_EVERY = 600.0
 """Seconds between repeated "still waiting" messages."""
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+STALL_POLLS = 5
+"""A waiting job that is not first in line polls the GPU only if no pass ran for this many ``poll`` periods."""
 
 
 class Waker:
@@ -180,7 +182,8 @@ class Supervisor:
         self._refresh(force=True)
         last_reason, last_report, holding = "", 0.0, False
         while True:
-            job = self.sched.job(job_id)
+            state = self.sched.ledger.read()
+            job = state.jobs.get(job_id)
             if job is None:
                 self.say(f"job {job_id} was removed from the queue (cancelled) before it started")
                 return 128 + signal.SIGTERM
@@ -201,7 +204,11 @@ class Supervisor:
                 self.sched.remove_waiting(job_id)
                 self.say(f"job {job_id} cancelled ({signal.Signals(sig).name}) before it started")
                 return 128 + sig
-            self._refresh()
+            # Running jobs poll anyway; among waiting ones only the first does, unless polling has stalled. The
+            # others never load NVML, which keeps a long queue light (about half the memory per waiting job).
+            first = min(i for i, j in state.jobs.items() if j.state is State.WAITING)
+            if job_id == first or time.time() - state.pass_time > STALL_POLLS * self.sched.settings.poll:
+                self._refresh()
 
     def _execute(self, job: Job, waker: Waker) -> int:
         env = {**job_environment(os.environ, sys.prefix), **seat_env(self.sched, job)}

@@ -61,7 +61,7 @@ def main() -> None:
         backend.snapshot()
         query.append(time.perf_counter() - start)
     result["gpu_query_ms_median"] = round(statistics.median(query) * 1000, 2)
-    if backend.name != "nvidia-smi":
+    if backend.name == "nvml":
         smi = open_backend("nvidia-smi")
         start = time.perf_counter()
         for _ in range(5):

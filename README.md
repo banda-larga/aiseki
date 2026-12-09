@@ -269,16 +269,19 @@ Jobs see `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID` (so CUDA numbers
 
 ## Overhead
 
-aiseki is pure Python with one small pure-Python dependency (`nvidia-ml-py`); nothing is compiled.
+aiseki is pure Python with one small pure-Python dependency (`nvidia-ml-py`); nothing is compiled. Measured with
+`benchmarks/measure.py` on a Linux server (A100 80GB, Python 3.12, NVML backend) and on a macOS laptop:
 
-| measured | where | value |
+| measured | Linux server | macOS laptop |
 |---|---|---|
-| `aiseki status`, `aiseki --version` (process start to exit) | macOS laptop, Python 3.12 | 40 ms (Python itself: 14 ms) |
-| memory of one job's supervisor process | macOS laptop | 14 MiB RSS |
-| `uvx` from a built wheel, cold cache / warm | macOS laptop | 0.94 s / 0.04 s |
+| GPU query (NVML; `nvidia-smi` instead: 36 ms) | 0.1 ms | - |
+| `aiseki --version` / `aiseki status` / `status` with a GPU query, start to exit | 58 / 60 / 113 ms | 40 / 40 / 40 ms |
+| `aiseki run --mem 0.5G -- true`, start to exit; queueing to start | 119 ms; under 0.1 s | - |
+| memory of a job's supervisor process, without / with NVML loaded | 17 / 39 MiB | 14 MiB |
+| CPU of a supervisor while its job runs / while it waits (20 waiting) | 0.07% / 0.16-0.27% | - |
+| `uvx` from a built wheel, cold cache / warm | - | 0.94 / 0.04 s |
 
-Reproduce on Linux with `python benchmarks/measure.py` (GPU query time, admission latency, supervisor memory and
-CPU while waiting).
+Only running jobs and the first waiting job query the GPU, so the other waiting jobs never load NVML.
 
 ## Limits
 
