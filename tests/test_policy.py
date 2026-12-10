@@ -227,3 +227,13 @@ def test_a_pass_is_fast_with_many_jobs(waiting: int) -> None:
     start = time.perf_counter()
     plan(jobs, snap([80] * 8, procs), owners, S, NOW)
     assert time.perf_counter() - start < 0.5
+
+
+def test_dependency_blocked_jobs_are_not_admitted_and_age_from_ready_at() -> None:
+    blocked = job(1, 10, submitted=NOW - 1000, after=[99], ready_at=None)
+    ready_recently = job(2, 60, submitted=NOW - 1000, after=[99], ready_at=NOW - 10)
+    backfill = job(3, 20, submitted=NOW - 5)
+    assert blocked.waiting_on_deps and not ready_recently.waiting_on_deps
+    result = plan([running(4, 50, [0]), blocked, ready_recently, backfill], snap([80]), {}, S, NOW)
+    assert set(result.admit) == {3}  # blocked skipped; ready_recently has not aged yet since ready_at=NOW-10
+    assert not result.hold

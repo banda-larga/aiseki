@@ -23,7 +23,9 @@ classifiers = [
 ]
 
 [project.urls]
+Homepage = "https://github.com/banda-larga/aiseki"
 Repository = "https://github.com/banda-larga/aiseki"
+Issues = "https://github.com/banda-larga/aiseki/issues"
 
 [project.scripts]
 aiseki = "aiseki:main"

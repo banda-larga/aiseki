@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from aiseki.settings import EXCEED_ACTIONS, Settings
-from aiseki.units import fmt_gib, parse_mem, round_up
+from aiseki.units import fmt_gib, parse_duration, parse_mem, round_up
 
 PEAK_RUNS_KEPT = 5
 PEAK_RUNS_USED = 3
@@ -31,6 +31,9 @@ class JobSpec:
     priority: int = 0
     exclusive: bool = False
     on_exceed: str | None = None
+    after: list[int] = field(default_factory=list)
+    after_any: list[int] = field(default_factory=list)
+    time_limit: float | str | None = None
     cwd: str = field(default_factory=os.getcwd)
 
     def __post_init__(self) -> None:
@@ -44,6 +47,16 @@ class JobSpec:
                 raise ValueError(f"--gpu-ids lists {len(self.gpu_ids)} GPUs but the job needs {self.gpus}")
         if self.on_exceed is not None and self.on_exceed not in EXCEED_ACTIONS:
             raise ValueError(f"--on-exceed must be one of {', '.join(EXCEED_ACTIONS)}")
+        for flag, attr in (("--after", "after"), ("--after-any", "after_any")):
+            ids = sorted({int(x) for x in getattr(self, attr)})
+            if any(i < 1 for i in ids):
+                raise ValueError(f"{flag} job ids must be positive")
+            setattr(self, attr, ids)
+        if self.time_limit is not None:
+            seconds = parse_duration(self.time_limit)
+            if seconds <= 0:
+                raise ValueError("--time must be positive")
+            self.time_limit = seconds
         self.mem = str(self.mem).strip().lower()
         if self.mem not in ("auto", "all"):
             parse_mem(self.mem.removeprefix("auto:"))  # validate early

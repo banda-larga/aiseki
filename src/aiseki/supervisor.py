@@ -30,7 +30,7 @@ from aiseki.jobs import Job, State
 from aiseki.scheduler import WAIT_INTERVAL, DuplicateJob, Scheduler, Seat
 from aiseki.settings import Settings
 from aiseki.spec import JobSpec
-from aiseki.units import fmt_gib
+from aiseki.units import fmt_duration, fmt_gib
 
 logger = logging.getLogger("aiseki")
 
@@ -122,8 +122,15 @@ def describe(job: Job) -> str:
     gpus = f" x {job.gpus} GPUs" if job.gpus > 1 else ""
     exclusive = " exclusive" if job.exclusive else ""
     only = f" on GPU {','.join(map(str, job.gpu_ids))}" if job.gpu_ids is not None else ""
+    limit = f" time {fmt_duration(job.time_limit)}" if job.time_limit is not None else ""
+    deps = []
+    if job.after:
+        deps.append(f"after {','.join(map(str, job.after))}")
+    if job.after_any:
+        deps.append(f"after-any {','.join(map(str, job.after_any))}")
+    dep_str = f" ({'; '.join(deps)})" if deps else ""
     note = f" [{job.note}]" if job.note else ""
-    return f"{job.name}: {mem}{gpus}{only}{exclusive}{note}"
+    return f"{job.name}: {mem}{gpus}{only}{exclusive}{limit}{dep_str}{note}"
 
 
 def job_environment(environ: Mapping[str, str], prefix: str) -> dict[str, str]:
@@ -204,9 +211,10 @@ class Supervisor:
                 self.sched._remove_waiting(job_id)
                 self.say(f"job {job_id} cancelled ({signal.Signals(sig).name}) before it started")
                 return 128 + sig
-            # Running jobs poll anyway; among waiting ones only the first does, unless polling has stalled. The
-            # others never load NVML, which keeps a long queue light (about half the memory per waiting job).
-            first = min(i for i, j in state.jobs.items() if j.state is State.WAITING)
+            # Running jobs poll anyway; among waiting ones only the first ready job does, unless polling has stalled.
+            # The others never load NVML, which keeps a long queue light (about half the memory per waiting job).
+            ready = [i for i, j in state.jobs.items() if j.state is State.WAITING and not j.waiting_on_deps]
+            first = min(ready) if ready else min(i for i, j in state.jobs.items() if j.state is State.WAITING)
             if job_id == first or time.time() - state.pass_time > STALL_POLLS * self.sched.settings.poll:
                 self._refresh()
 
@@ -223,24 +231,37 @@ class Supervisor:
             return 127
         command = procs.ref(child.pid) or procs.ProcRef(child.pid, "")  # "": it exited already
         self.sched._mark_started(job.id, command, session)
-        code = self._watch(job, child, waker)
-        self.sched._finish(job.id, code)
-        self.say(f"job {job.id} finished: exit {code}")
+        code, timed_out = self._watch(job, child, waker)
+        self.sched._finish(job.id, code, timed_out=timed_out)
+        self.say(f"job {job.id} finished: exit {code}" + (" (timed out)" if timed_out else ""))
         return code
 
-    def _watch(self, job: Job, child: subprocess.Popen[bytes], waker: Waker) -> int:
-        """Wait for the command, forwarding stop signals and applying the exceed action; then stop leftovers."""
+    def _watch(self, job: Job, child: subprocess.Popen[bytes], waker: Waker) -> tuple[int, bool]:
+        """Wait for the command, forwarding stop signals and applying time/memory limits; then stop leftovers."""
         poll = self.sched.settings.poll
         grace = self.sched.settings.grace
+        deadline_at = time.monotonic() + job.time_limit if job.time_limit is not None else None
         kill_at: float | None = None
+        timed_out = False
         warned: list[int] = []
         while child.poll() is None:
-            for sig in waker.wait(poll):
+            wait_for = poll
+            if kill_at is None and deadline_at is not None:
+                wait_for = min(wait_for, max(0.0, deadline_at - time.monotonic()))
+            elif kill_at is not None and kill_at < float("inf"):
+                wait_for = min(wait_for, max(0.0, kill_at - time.monotonic()))
+            for sig in waker.wait(wait_for):
                 self.say(f"job {job.id}: {signal.Signals(sig).name} received, stopping the job")
                 _signal_group(child.pid, signal.SIGTERM if sig == signal.SIGHUP else sig)
                 kill_at = kill_at or time.monotonic() + grace
             if child.poll() is not None:
                 break
+            if deadline_at is not None and kill_at is None and time.monotonic() >= deadline_at:
+                assert job.time_limit is not None
+                self.say(f"job {job.id} reached its time limit ({fmt_duration(job.time_limit)}): SIGTERM")
+                _signal_group(child.pid, signal.SIGTERM)
+                kill_at = time.monotonic() + grace
+                timed_out = True
             if kill_at is not None and time.monotonic() >= kill_at:
                 self.say(f"job {job.id} still running {grace:.0f}s after SIGTERM: SIGKILL")
                 _signal_group(child.pid, signal.SIGKILL)
@@ -268,7 +289,7 @@ class Supervisor:
                 waker.wait(0.2)
             if procs.group_alive(child.pid):
                 _signal_group(child.pid, signal.SIGKILL)
-        return 128 - code if code < 0 else code
+        return (128 - code if code < 0 else code), timed_out
 
 
 def _isolation(session: bool) -> dict[str, Any]:

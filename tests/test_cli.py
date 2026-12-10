@@ -153,3 +153,28 @@ def test_status_shows_users_and_outside_processes(machine) -> None:
     text = format_status(replace(status, jobs=jobs))
     assert "USER" in text and " ann " in text and " bob " in text
     assert "USER" not in format_status(replace(status, jobs=jobs[:1]))
+
+
+def test_cli_after_time_and_status_watch(machine) -> None:
+    m: Machine = machine([24])
+    j1 = cli(m, "run", "-d", "-m", "1G", "--", sys.executable, "-c", "import time; time.sleep(0.3)").stdout.strip()
+    j2 = cli(m, "run", "-d", "-m", "1G", "--after", j1, "--time", "10s", "--", sys.executable, "-c", "print('ok')")
+    assert j2.returncode == 0, j2.stderr
+    assert cli(m, "wait", j1, j2.stdout.strip()).returncode == 0
+    timed = cli(m, "run", "-m", "1G", "--time", "0.4s", "--", sys.executable, "-c", "import time; time.sleep(30)")
+    assert timed.returncode == 143
+    assert "timed out" in cli(m, "history").stdout
+    bad_watch = cli(m, "status", "--watch", "--json")
+    assert bad_watch.returncode == 2 and "--watch cannot be used with --json" in bad_watch.stderr
+    watch = subprocess.Popen(
+        [sys.executable, "-m", "aiseki", "--home", str(m.home), "status", "-w"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**__import__("os").environ, "AISEKI_POLL": "0.1", "AISEKI_MARGIN": "0"},
+    )
+    assert watch.stdout is not None
+    first_line = watch.stdout.readline()
+    assert "GPU" in first_line
+    watch.send_signal(__import__("signal").SIGINT)
+    assert watch.wait(timeout=10) == 0

@@ -103,7 +103,8 @@ class _Observed:
 
 
 def is_aged(job: Job, settings: Settings, now: float) -> bool:
-    return now - job.submitted >= settings.age
+    since = job.ready_at if job.ready_at is not None else job.submitted
+    return now - since >= settings.age
 
 
 def queue_order(jobs: list[Job], settings: Settings, now: float) -> list[Job]:
@@ -111,9 +112,10 @@ def queue_order(jobs: list[Job], settings: Settings, now: float) -> list[Job]:
 
     def key(job: Job) -> tuple[bool, int, float, int]:
         aged = is_aged(job, settings, now)
-        return (not aged, 0 if aged else -job.priority, job.submitted, job.id)
+        since = job.ready_at if job.ready_at is not None else job.submitted
+        return (not aged, 0 if aged else -job.priority, since, job.id)
 
-    return sorted((j for j in jobs if j.state is State.WAITING), key=key)
+    return sorted((j for j in jobs if j.state is State.WAITING and not j.waiting_on_deps), key=key)
 
 
 def plan(jobs: list[Job], snapshot: Snapshot, owners: dict[int, int], settings: Settings, now: float) -> Plan:

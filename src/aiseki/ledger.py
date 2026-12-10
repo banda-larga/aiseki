@@ -60,7 +60,7 @@ class LedgerState:
         )
 
 
-def write_atomic(path: Path, text: str) -> None:
+def write_atomic(path: Path, text: str, *, mode: int | None = None) -> None:
     """Replace ``path`` with ``text`` so that readers see either the old or the new content, never a mix."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -68,6 +68,8 @@ def write_atomic(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -118,6 +120,10 @@ class Ledger:
         """Hold an exclusive ``flock`` on ``<home>/<name>``; yields False if ``blocking`` is off and it is taken."""
         fd = os.open(self.home / name, os.O_RDONLY | os.O_CREAT, 0o644)  # flock needs no write access
         try:
+            if self.shared:
+                st = os.fstat(fd)
+                if st.st_uid == os.getuid() and not (st.st_mode & stat.S_IRGRP):
+                    os.fchmod(fd, 0o644)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
@@ -136,7 +142,9 @@ class Ledger:
             except LedgerCorrupt as exc:
                 state = self._recover(exc)
             yield state
-            write_atomic(self.path, json.dumps(state.to_dict(), separators=(",", ":")))
+            write_atomic(
+                self.path, json.dumps(state.to_dict(), separators=(",", ":")), mode=0o664 if self.shared else None
+            )
 
     def _recover(self, exc: LedgerCorrupt) -> LedgerState:
         """Keep a corrupt ledger aside and start empty. Running jobs' GPU memory is still seen (as outside usage)."""
@@ -155,15 +163,13 @@ class Ledger:
         return data if isinstance(data, dict) else {}
 
     def write_peaks(self, peaks: dict[str, Any]) -> None:
-        write_atomic(self.peaks_path, json.dumps(peaks, indent=1, sort_keys=True))
+        write_atomic(self.peaks_path, json.dumps(peaks, indent=1, sort_keys=True), mode=0o664 if self.shared else None)
 
     def append_history(self, record: dict[str, Any]) -> None:
         self._append(self.history_path, json.dumps(record, separators=(",", ":")) + "\n")
         if self.history_path.stat().st_size > 4_000_000:
             lines = self.history_path.read_text().splitlines()[-HISTORY_KEEP:]
-            write_atomic(self.history_path, "\n".join(lines) + "\n")
-            if self.shared:
-                os.chmod(self.history_path, 0o664)
+            write_atomic(self.history_path, "\n".join(lines) + "\n", mode=0o664 if self.shared else None)
 
     def read_history(self, limit: int | None = None) -> list[dict[str, Any]]:
         try:

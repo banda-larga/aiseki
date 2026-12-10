@@ -62,6 +62,9 @@ def _add_job_options(parser: argparse.ArgumentParser, defaults: bool = False) ->
     parser.add_argument(
         "--on-exceed", choices=["warn", "block", "kill"], default=none, help="when usage exceeds the reservation"
     )
+    parser.add_argument("--after", default=none, help="wait for these job ids to exit 0, e.g. 12 or 12,13")
+    parser.add_argument("--after-any", default=none, help="wait for these job ids to finish (any exit code)")
+    parser.add_argument("--time", dest="time_limit", default=none, help="max runtime once started, e.g. 2h or 30m")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -104,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true", help="machine-readable output")
     status.add_argument("-a", "--all", action="store_true", help="also show recently finished jobs")
     status.add_argument("-v", "--verbose", action="store_true", help="also list GPU processes outside aiseki")
+    status.add_argument("-w", "--watch", action="store_true", help="keep updating every poll interval until Ctrl-C")
 
     cancel = sub.add_parser("cancel", help="cancel jobs (SIGTERM, SIGKILL after the grace period)")
     cancel.add_argument("ids", nargs="*", type=int)
@@ -172,18 +176,25 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _job_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    keys = ("mem", "gpus", "name", "priority", "exclusive", "on_exceed")
+    keys = ("mem", "gpus", "name", "priority", "exclusive", "on_exceed", "time_limit")
     kwargs = {k: getattr(args, k) for k in keys if getattr(args, k, None) is not None}
     if getattr(args, "gpu_ids", None):
-        kwargs["gpu_ids"] = _gpu_ids(args.gpu_ids, "--gpu-ids")
+        kwargs["gpu_ids"] = _int_list(args.gpu_ids, "--gpu-ids")
+    if getattr(args, "after", None):
+        kwargs["after"] = _int_list(args.after, "--after")
+    if getattr(args, "after_any", None):
+        kwargs["after_any"] = _int_list(args.after_any, "--after-any")
     return kwargs
 
 
-def _gpu_ids(text: str, origin: str) -> list[int]:
+def _int_list(text: str, origin: str) -> list[int]:
     try:
-        return [int(x) for x in text.split(",") if x.strip()]
+        items = [int(x) for x in text.split(",") if x.strip()]
     except ValueError:
-        raise ValueError(f"{origin}={text!r} is not a comma-separated list of GPU indices") from None
+        raise ValueError(f"{origin}={text!r} is not a comma-separated list of integers") from None
+    if not items:
+        raise ValueError(f"{origin}={text!r} is empty")
+    return items
 
 
 def _with_visible_devices(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -194,7 +205,7 @@ def _with_visible_devices(kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if visible and "gpu_ids" not in kwargs:
-        kwargs = {**kwargs, "gpu_ids": _gpu_ids(visible, "CUDA_VISIBLE_DEVICES")}
+        kwargs = {**kwargs, "gpu_ids": _int_list(visible, "CUDA_VISIBLE_DEVICES")}
     return kwargs
 
 
@@ -245,9 +256,23 @@ def _submit(sched: Scheduler, args: argparse.Namespace) -> int:
 
 
 def _status(sched: Scheduler, args: argparse.Namespace) -> int:
-    status = sched.status(finished=10 if args.all else 0)
-    print(json.dumps(status.to_dict(), indent=2) if args.json else format_status(status, args.verbose))
-    return 0
+    if args.watch and args.json:
+        raise ValueError("--watch cannot be used with --json")
+    finished = 10 if args.all else 0
+    if not args.watch:
+        status = sched.status(finished=finished)
+        print(json.dumps(status.to_dict(), indent=2) if args.json else format_status(status, args.verbose))
+        return 0
+    tty = sys.stdout.isatty()
+    try:
+        while True:
+            text = format_status(sched.status(finished=finished), args.verbose)
+            prefix = "\033[H\033[J" if tty else ""
+            sys.stdout.write(prefix + text + "\n")
+            sys.stdout.flush()
+            time.sleep(sched.settings.poll)
+    except KeyboardInterrupt:
+        return 0
 
 
 def format_status(status: Status, verbose: bool = False) -> str:
@@ -311,6 +336,8 @@ def _job_row(job: Job, now: float, with_user: bool) -> list[str]:
         flags.append("exclusive")
     if job.priority:
         flags.append(f"priority {job.priority}")
+    if job.time_limit is not None:
+        flags.append(f"limit {fmt_duration(job.time_limit)}")
     gpus = ",".join(map(str, job.assigned))
     mem = fmt_gib(max(job.reserved.values()))
     since = fmt_duration(now - (job.started_at or job.admitted_at or now))
@@ -322,6 +349,8 @@ def _history_rows(records: list[dict[str, Any]]) -> list[str]:
     for r in records:
         reserved = max((float(v) for v in (r.get("reserved") or {}).values()), default=0.0)
         notes = []
+        if r.get("timed_out"):
+            notes.append("timed out")
         if r.get("killed"):
             notes.append("killed: over reservation")
         elif r.get("exceeded"):

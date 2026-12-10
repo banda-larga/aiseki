@@ -565,3 +565,65 @@ def test_public_python_api_surface(tmp_path: Path) -> None:
     bad = Scheduler(tmp_path / "home", backend=f"fake:{tmp_path / 'missing'}")
     with pytest.raises(BackendError, match="not found"):
         bad.submit(["true"], mem="1G")
+
+
+def test_job_dependencies_after_and_after_any(machine) -> None:
+    """--after waits for exit 0 and cascades cancellation on failure; --after-any runs regardless."""
+    m: Machine = machine([24])
+    sched = m.scheduler()
+
+    # Chain on success: j1 -> j2
+    j1 = sched.submit(m.job(4, 0.8), mem="4G", name="train")
+    j2 = sched.submit(m.job(4, 0.3), mem="4G", name="eval", after=[j1])
+    assert sched.job(j2) is not None and sched.job(j2).waiting_on_deps
+    assert sched.wait(j1, timeout=30) == 0
+    assert sched.wait(j2, timeout=30) == 0
+    recs = {int(r["job"]): r for r in m.read_records()}
+    assert recs[j2]["start"] >= recs[j1]["end"] - 0.1
+
+    # Already-succeeded dependency starts immediately; unknown or failed dependency is rejected
+    j_now = sched.submit(m.job(1, 0.1), mem="1G", after=[j1])
+    assert sched.wait(j_now, timeout=30) == 0
+    with pytest.raises(ValueError, match="not in the queue or history"):
+        sched.submit(m.job(1, 0.1), mem="1G", after=[9999])
+
+    # Failure cascades: fail -> dep_ok -> dep_chain are cancelled, while dep_any still runs
+    fail = sched.submit(m.job(4, 0.6, exit=2), mem="4G", name="fail")
+    dep_ok = sched.submit(m.job(4, 0.2), mem="4G", name="dep-ok", after=[fail])
+    dep_chain = sched.submit(m.job(4, 0.2), mem="4G", name="dep-chain", after=[dep_ok])
+    dep_any = sched.submit(m.job(4, 0.2), mem="4G", name="dep-any", after_any=[fail])
+    assert sched.wait(fail, timeout=30) == 2
+    assert sched.wait(dep_ok, timeout=30) is None
+    assert sched.wait(dep_chain, timeout=30) is None
+    assert sched.wait(dep_any, timeout=30) == 0
+    assert sched.finished(dep_ok) is None and sched.finished(dep_chain) is None
+    with pytest.raises(ValueError, match="already failed"):
+        sched.submit(m.job(1, 0.1), mem="1G", after=[fail])
+
+
+def test_job_dependency_on_cancelled_waiting_job(machine) -> None:
+    """Cancelling a waiting job immediately cancels --after dependents and unblocks --after-any."""
+    m: Machine = machine([24])
+    sched = m.scheduler()
+    blocker = sched.submit(m.job(20, 30), mem="20G")
+    wait_until(lambda: (j := sched.job(blocker)) is not None and j.state is State.RUNNING)
+    parent = sched.submit(m.job(10, 0.2), mem="10G", name="parent")
+    dep_ok = sched.submit(m.job(1, 0.1), mem="1G", name="dep-ok", after=[parent])
+    dep_any = sched.submit(m.job(1, 0.1), mem="1G", name="dep-any", after_any=[parent])
+    sched.cancel(parent)
+    assert sched.wait(dep_ok, timeout=30) is None
+    assert sched.wait(dep_any, timeout=30) == 0  # fits right next to blocker (20 + 1 <= 24)
+    sched.cancel(blocker)
+    sched.wait(blocker, timeout=30)
+
+
+def test_time_limit_stops_long_job_and_records_timeout(machine) -> None:
+    """A job that runs past time_limit gets SIGTERM and is marked timed_out in history."""
+    m: Machine = machine([24])
+    sched = m.scheduler()
+    code = sched.run(m.job(2, 30), mem="4G", name="too-long", time_limit="0.5s")
+    assert code == 128 + signal.SIGTERM
+    record = sched.ledger.read_history()[-1]
+    assert record["timed_out"] is True and record["name"] == "too-long"
+    with pytest.raises(ValueError, match="--time must be positive"):
+        sched.submit(m.job(1, 0.1), mem="1G", time_limit="0s")

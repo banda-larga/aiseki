@@ -40,7 +40,15 @@ class Job:
     exclusive: bool = False
     priority: int = 0
     on_exceed: str = "block"
+    after: list[int] = field(default_factory=list)
+    """Job ids that must finish with exit code 0 before this job can start."""
+    after_any: list[int] = field(default_factory=list)
+    """Job ids that must finish (with any outcome) before this job can start."""
+    time_limit: float | None = None
+    """Maximum wall-clock runtime in seconds once started (None: unlimited)."""
     submitted: float = 0.0
+    ready_at: float | None = None
+    """When all dependencies were satisfied (None while blocked by ``after`` / ``after_any``)."""
     state: State = State.WAITING
     supervisor: ProcRef | None = None
     root: ProcRef | None = None
@@ -80,6 +88,11 @@ class Job:
     def active(self) -> bool:
         """True while the job holds a reservation (``ADMITTED`` or ``RUNNING``)."""
         return self.state in (State.ADMITTED, State.RUNNING)
+
+    @property
+    def waiting_on_deps(self) -> bool:
+        """True while the job is blocked by ``after`` or ``after_any`` dependencies."""
+        return self.state is State.WAITING and bool(self.after or self.after_any) and self.ready_at is None
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-ready (JSON turns the integer GPU keys into strings; :meth:`from_dict` turns them back)."""

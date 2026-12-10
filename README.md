@@ -25,8 +25,9 @@ aiseki run -d --mem 30G -- python train.py               # queue in the backgrou
 aiseki run -d --gpus 2 --mem 40G -- torchrun --nproc-per-node 2 train.py
 aiseki run -d --mem auto --name sft -- python train.py   # reserve the peak measured on earlier runs
 aiseki run -d --exclusive --mem 20G -- python bench.py   # no other job of ours on its GPU: clean timings
+aiseki run -d --after 12 --time 2h -- python eval.py     # run after job 12 exits 0; stop after 2h
 aiseki submit jobs.txt                                   # many jobs, one per line: [options] command
-aiseki status                                            # or: aiseki st
+aiseki status -w                                         # or: aiseki st (-w updates live)
 aiseki logs -f 12  |  aiseki cancel 12  |  aiseki wait 12  |  aiseki history  |  aiseki peaks
 ```
 
@@ -47,16 +48,19 @@ ID  NAME  STATE    GPUS  MEM  USED   PEAK   TIME   NOTE
 
 ## Recipes
 
-**A sweep before going home.** Queue it all; jobs pack as densely as memory allows, small ones backfill around big
-ones, and no job waits more than `age` (20 min) plus the runs already going when it aged. Jobs keep running after
-you log out (on systemd machines with `KillUserProcesses=yes`, run `loginctl enable-linger` once, as for tmux).
+**A sweep or train → eval pipeline before going home.** Queue it all; jobs pack as densely as memory allows, small
+ones backfill around big ones, and no job waits more than `age` (20 min) plus the runs already going when it aged.
+Chain stages with `--after ID[,ID]` (runs only if every parent exits 0; `--after-any` runs regardless) and guard
+against hangs with `--time 4h`. Jobs keep running after you log out (on systemd machines with `KillUserProcesses=yes`,
+run `loginctl enable-linger` once, as for tmux).
 
 ```bash
 for lr in 1e-5 3e-5 1e-4; do for seed in 1 2 3; do
-  aiseki run -d --mem 30G --name "sft-lr$lr-s$seed" -- python train.py --lr $lr --seed $seed
+  id=$(aiseki run -d --mem 30G --time 4h --name "sft-lr$lr-s$seed" -- python train.py --lr $lr --seed $seed)
+  aiseki run -d --mem 16G --after "$id" --name "eval-lr$lr-s$seed" -- python eval.py --lr $lr --seed $seed
 done; done
-aiseki status            # in the morning: what ran, what waits and why
-aiseki history           # exit codes, peak memory, runs that shared their GPU
+aiseki status -w         # live view: what runs, what waits and why
+aiseki history           # exit codes, peak memory, timeouts, runs that shared their GPU
 aiseki retry 17 23       # queue failed runs again (same options, current environment)
 ```
 
@@ -222,9 +226,11 @@ implementation.
 
 **Job options (`JobSpec`).** `run`, `submit`, and `reserve` accept `JobSpec` keyword arguments: `mem="auto"` (`"30G"`,
 `"auto"`, `"auto:20G"`, or `"all"`), `gpus=1`, `gpu_ids=None` (`list[int]`), `name=None`, `priority=0`,
-`exclusive=False`, `on_exceed=None` (`"warn"`, `"block"`, or `"kill"`), and `cwd=os.getcwd()`. Bad arguments or a
-request that can never fit on the machine (more memory than a GPU minus `margin` or `budget`, more GPUs than available,
-or an unmanaged GPU in `gpu_ids`) raise `ValueError`.
+`exclusive=False`, `on_exceed=None` (`"warn"`, `"block"`, or `"kill"`), `after=[]` (`list[int]`, wait for exit 0),
+`after_any=[]` (`list[int]`, wait for any outcome), `time_limit=None` (`"2h"` or seconds; `run`/`submit` only), and
+`cwd=os.getcwd()`. Bad arguments, an unknown/already-failed dependency, or a request that can never fit on the machine
+(more memory than a GPU minus `margin` or `budget`, more GPUs than available, or an unmanaged GPU in `gpu_ids`) raise
+`ValueError`.
 
 **`Scheduler` methods:**
 
@@ -238,7 +244,7 @@ or an unmanaged GPU in `gpu_ids`) raise `ValueError`.
 | `retry(job_id)` | `int`: new job id queued with the finished job's original request and the current environment. | `KeyError` (not in history), `ValueError` (no longer fits), `BackendError` |
 | `status(refresh=True, finished=0)` | `Status`: GPUs, outside processes, active/waiting `Job`s, optionally the last `finished` history records, and warnings. When `refresh=True`, runs a pass if stale; GPU query failures go into `status.warnings`. | — |
 | `job(job_id)` | `Job \| None`: current ledger record, or `None` once it left the queue. | — |
-| `finished(job_id)` | `dict \| None`: history record of a finished job (`id`, `name`, `exit`, `gpus`, `reserved`, `peak`, `peak_per_gpu`, `started`, `ended`, `exceeded`, `killed`, `shared`, `log`, `user`, `request`, …), or `None`. | — |
+| `finished(job_id)` | `dict \| None`: history record of a finished job (`id`, `name`, `exit`, `gpus`, `reserved`, `peak`, `peak_per_gpu`, `started`, `ended`, `exceeded`, `killed`, `timed_out`, `shared`, `log`, `user`, `request`, …), or `None`. | — |
 | `peaks()` / `forget(key)` | `dict` of measured peaks per key / `bool` (whether `key` had measurements to delete). | — |
 | `validate(spec: JobSpec)` | `float \| None`: resolved GiB per GPU (`None` for whole GPUs) if `spec` can fit. | `ValueError` (can never fit), `BackendError` |
 | `refresh(force=False)` | `bool`: whether a scheduling pass ran (skipped unless stale or `force=True`). | `BackendError` |
@@ -246,13 +252,14 @@ or an unmanaged GPU in `gpu_ids`) raise `ValueError`.
 **Return types:**
 
 - **`Job`** (in `status().jobs` and returned by `job()`): dataclass with request fields (`id`, `name`, `key`, `user`,
-  `cmd`, `cwd`, `mem: float | None`, `mem_spec`, `gpus`, `gpu_ids`, `exclusive`, `priority`, `on_exceed`, `submitted`,
-  `log`, `note`, `request`), live scheduling fields (`state: State`, `assigned: list[int]`,
-  `reserved: dict[int, float]`, `admitted_at`, `started_at`, `hold: list[int] | None`, `reason: str`,
-  `usage: dict[int, float]`, `peak: dict[int, float]`, `measured: bool`, `exceeded: list[int]`, `kill: bool`,
-  `orphan: bool`, `shared: bool`), properties `active` and `exclusive_gpu`, and `to_dict()` / `Job.from_dict(data)`.
-  Memory values are GiB per GPU; GPU dict keys are integer GPU indices. `State` is a `str` enum (`State.WAITING`,
-  `State.ADMITTED`, `State.RUNNING`).
+  `cmd`, `cwd`, `mem: float | None`, `mem_spec`, `gpus`, `gpu_ids`, `exclusive`, `priority`, `on_exceed`,
+  `after: list[int]`, `after_any: list[int]`, `time_limit: float | None`, `submitted`, `ready_at`, `log`, `note`,
+  `request`), live scheduling fields (`state: State`, `assigned: list[int]`, `reserved: dict[int, float]`,
+  `admitted_at`, `started_at`, `hold: list[int] | None`, `reason: str`, `usage: dict[int, float]`,
+  `peak: dict[int, float]`, `measured: bool`, `exceeded: list[int]`, `kill: bool`, `orphan: bool`, `shared: bool`),
+  properties `active`, `exclusive_gpu`, and `waiting_on_deps`, and `to_dict()` / `Job.from_dict(data)`. Memory values
+  are GiB per GPU; GPU dict keys are integer GPU indices. `State` is a `str` enum (`State.WAITING`, `State.ADMITTED`,
+  `State.RUNNING`).
 - **`Status`** (returned by `status()`): `gpus` (dicts with `index`, `name`, `total`, `used`, `ours`, `outside`,
   `free`, `processes`, `visible`, `unexplained`, `managed`, `blocked`), `others` (outside GPU processes: `gpu`, `pid`,
   `user`, `mem`), `jobs: list[Job]`, `finished: list[dict]`, `source`, `time`, `warnings: list[str]`, and `to_dict()`.

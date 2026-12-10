@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -146,4 +147,6 @@ def save_setting(home: Path, key: str, value: str | None) -> None:
     home.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".config.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    if home.stat().st_mode & stat.S_IWGRP:
+        os.chmod(tmp, 0o664)
     os.replace(tmp, path)

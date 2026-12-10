@@ -114,7 +114,8 @@ class Scheduler:
             with self.ledger.transaction() as state:
                 # Query inside the lock: a snapshot older than the ledger would show processes of jobs that
                 # have just finished as someone else's.
-                self._pass(state, self.backend.snapshot())
+                cancelled = self._pass(state, self.backend.snapshot())
+            _signal_cancelled(cancelled)
         return True
 
     def _stale(self) -> bool:
@@ -124,9 +125,10 @@ class Scheduler:
             return True
         return time.time() - last >= self.settings.poll
 
-    def _pass(self, state: LedgerState, snapshot: Snapshot) -> None:
+    def _pass(self, state: LedgerState, snapshot: Snapshot) -> list[procs.ProcRef]:
         now = time.time()
         self._prune(state, now)
+        cancelled = self._resolve_dependencies(state, now)
         jobs = list(state.jobs.values())
         owners = self._owners(snapshot, [j for j in jobs if j.active])
         snapshot = self._hold_outside_peaks(state, snapshot, owners, now)
@@ -158,6 +160,46 @@ class Scheduler:
             job.hold = targets
         for job_id, reason in result.reasons.items():
             state.jobs[job_id].reason = reason
+        return cancelled
+
+    def _resolve_dependencies(self, state: LedgerState, now: float) -> list[procs.ProcRef]:
+        """Update waiting jobs blocked on ``after`` / ``after_any``: unblock ready ones, cancel failed chains."""
+        if not any(j.waiting_on_deps for j in state.jobs.values()):
+            return []
+        history = {int(r["id"]): r for r in self.ledger.read_history() if "id" in r}
+        cancelled: list[procs.ProcRef] = []
+        changed = True
+        while changed:
+            changed = False
+            for job in list(state.jobs.values()):
+                if not job.waiting_on_deps:
+                    continue
+                failed: tuple[int, str] | None = None
+                for dep in job.after:
+                    if dep not in state.jobs:
+                        rec = history.get(dep)
+                        if rec is None:
+                            failed = (dep, "was cancelled")
+                            break
+                        if rec.get("exit") != 0:
+                            code = "lost" if rec.get("exit") is None else f"exit {rec['exit']}"
+                            failed = (dep, f"failed ({code})")
+                            break
+                if failed is not None:
+                    del state.jobs[job.id]
+                    dep_id, detail = failed
+                    self.ledger.event(f"cancel job {job.id} {job.name}: dependency job {dep_id} {detail}")
+                    if job.supervisor is not None and job.supervisor != job.root:
+                        cancelled.append(job.supervisor)
+                    changed = True
+                    continue
+                pending = [d for d in sorted(set(job.after) | set(job.after_any)) if d in state.jobs]
+                if not pending:
+                    job.ready_at = now
+                    job.reason = ""
+                else:
+                    job.reason = f"waiting for job {', '.join(map(str, pending))}"
+        return cancelled
 
     def _hold_outside_peaks(
         self, state: LedgerState, snapshot: Snapshot, owners: dict[int, int], now: float
@@ -274,7 +316,9 @@ class Scheduler:
         with self.ledger.transaction() as state:
             if unique and (same := [j.id for j in state.jobs.values() if j.key == spec.key]):
                 raise DuplicateJob(same[0])
+            pending = self._check_dependencies(spec, state)
             mem, note = self._resolve(spec)
+            now = time.time()
             job = Job(
                 id=state.next_id,
                 name=spec.display_name,
@@ -289,7 +333,12 @@ class Scheduler:
                 exclusive=spec.exclusive,
                 priority=spec.priority,
                 on_exceed=spec.on_exceed or self.settings.on_exceed,
-                submitted=time.time(),
+                after=list(spec.after),
+                after_any=list(spec.after_any),
+                time_limit=float(spec.time_limit) if spec.time_limit is not None else None,
+                submitted=now,
+                ready_at=None if pending else now,
+                reason=f"waiting for job {', '.join(map(str, pending))}" if pending else "",
                 supervisor=supervisor,
                 root=root,
                 note=note,
@@ -304,9 +353,32 @@ class Scheduler:
     def validate(self, spec: JobSpec) -> float | None:
         """Check whether ``spec`` can fit on this machine; returns its GiB per GPU (None: whole GPUs).
 
-        Raises :exc:`ValueError` if it can never fit, or :exc:`aiseki.backends.BackendError` if the GPU query fails.
+        Raises :exc:`ValueError` if it can never fit (or references a missing/failed dependency), or
+        :exc:`aiseki.backends.BackendError` if the GPU query fails.
         """
+        if spec.after or spec.after_any:
+            try:
+                state = self.ledger.read()
+            except LedgerCorrupt:
+                state = LedgerState()
+            self._check_dependencies(spec, state)
         return self._resolve(spec)[0]
+
+    def _check_dependencies(self, spec: JobSpec, state: LedgerState) -> list[int]:
+        """Validate ``spec.after`` / ``spec.after_any`` against queue and history; returns still-queued ids."""
+        deps = sorted(set(spec.after) | set(spec.after_any))
+        if not deps:
+            return []
+        missing = [d for d in deps if d not in state.jobs]
+        history = {int(r["id"]): r for r in self.ledger.read_history() if "id" in r} if missing else {}
+        for dep in missing:
+            rec = history.get(dep)
+            if rec is None:
+                raise ValueError(f"dependency job {dep} is not in the queue or history")
+            if dep in spec.after and rec.get("exit") != 0:
+                code = "lost" if rec.get("exit") is None else f"exit {rec['exit']}"
+                raise ValueError(f"dependency job {dep} already failed ({code})")
+        return [d for d in deps if d in state.jobs]
 
     def _resolve(self, spec: JobSpec) -> tuple[float | None, str]:
         mem, note = resolve_mem(spec, self.ledger.read_peaks(), self.settings)
@@ -355,29 +427,33 @@ class Scheduler:
                 job.pgid = command.pid
                 job.sid = command.pid if session else None
 
-    def _finish(self, job_id: int, exit_code: int | None) -> None:
+    def _finish(self, job_id: int, exit_code: int | None, *, timed_out: bool = False) -> None:
         """Release a job's reservation, record its history and peak, and admit what now fits."""
         with self.ledger.transaction() as state:
             job = state.jobs.get(job_id)
             if job is not None:
-                self._finish_locked(state, job, exit_code, time.time())
+                self._finish_locked(state, job, exit_code, time.time(), timed_out=timed_out)
         with suppress(BackendError):  # if the GPU query fails, the next poller admits the waiting jobs
             self.refresh(force=True)
 
-    def _finish_locked(self, state: LedgerState, job: Job, exit_code: int | None, now: float) -> None:
+    def _finish_locked(
+        self, state: LedgerState, job: Job, exit_code: int | None, now: float, *, timed_out: bool = False
+    ) -> None:
         del state.jobs[job.id]
         if job.state is not State.RUNNING:
             self.ledger.event(f"cancel job {job.id} {job.name} ({job.state.value})")
             return
         peak = max(job.peak.values(), default=None) if job.measured else None
         seconds = now - (job.started_at or now)
-        self.ledger.append_history(_history_record(job, exit_code, peak, now))
+        self.ledger.append_history(_history_record(job, exit_code, peak, now, timed_out=timed_out))
         if peak is not None:
             peaks = self.ledger.read_peaks()
             run = {"peak": peak, "gpus": job.peak, "exit": exit_code, "seconds": seconds, "end": now}
             record_peak(peaks, job.key, run)
             self.ledger.write_peaks(peaks)
         code = "lost (processes gone)" if exit_code is None else f"exit {exit_code}"
+        if timed_out:
+            code += " (timed out)"
         self.ledger.event(f"finish job {job.id} {job.name}: {code} after {seconds:.0f}s, peak {fmt_gib(peak)}")
 
     def _set_log(self, job_id: int, log: str) -> None:
@@ -388,12 +464,19 @@ class Scheduler:
 
     def _remove_waiting(self, job_id: int) -> bool:
         """Remove a job that has not started. False if it already runs (or is gone)."""
+        now = time.time()
         with self.ledger.transaction() as state:
             job = state.jobs.get(job_id)
             if job is None or job.state is State.RUNNING:
                 return False
-            self._finish_locked(state, job, None, time.time())
-            return True
+            self._finish_locked(state, job, None, now)
+            cancelled = self._resolve_dependencies(state, now)
+            unblocked = any(j.state is State.WAITING and not j.waiting_on_deps for j in state.jobs.values())
+        _signal_cancelled(cancelled)
+        if unblocked:
+            with suppress(BackendError):
+                self.refresh(force=True)
+        return True
 
     # -- user-facing operations ---------------------------------------------------------------------------------------
 
@@ -580,7 +663,18 @@ class Seat:
         os.environ.update(self.env)
 
 
-def _history_record(job: Job, exit_code: int | None, peak: float | None, now: float) -> dict[str, Any]:
+def _signal_cancelled(supervisors: list[procs.ProcRef]) -> None:
+    """Wake waiting supervisors whose jobs were cancelled (e.g. by a failed dependency)."""
+    me = os.getpid()
+    for sup in procs.alive(supervisors):
+        if sup.pid != me:
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(sup.pid, signal.SIGTERM)
+
+
+def _history_record(
+    job: Job, exit_code: int | None, peak: float | None, now: float, *, timed_out: bool = False
+) -> dict[str, Any]:
     return {
         "id": job.id,
         "name": job.name,
@@ -597,6 +691,7 @@ def _history_record(job: Job, exit_code: int | None, peak: float | None, now: fl
         "peak_per_gpu": job.peak if job.measured else None,
         "exceeded": bool(job.exceeded) or job.kill,
         "killed": job.kill,
+        "timed_out": timed_out,
         "shared": job.shared,
         "log": job.log,
         "user": job.user,

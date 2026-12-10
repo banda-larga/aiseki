@@ -147,3 +147,23 @@ def test_a_group_writable_home_is_shared(tmp_path: Path) -> None:
     with ledger.lock(blocking=False) as acquired:  # read-only lock file: still lockable
         assert acquired
     assert not Ledger(tmp_path / "private").shared
+
+
+def test_shared_home_survives_restrictive_umask(tmp_path: Path) -> None:
+    """Under umask 0077, files created in a group-writable shared home remain group-accessible."""
+    home = tmp_path / "team-umask"
+    home.mkdir()
+    os.chmod(home, 0o2775)
+    old_umask = os.umask(0o077)
+    try:
+        ledger = Ledger(home)
+        with ledger.transaction():
+            ledger.write_peaks({"k": {"runs": []}})
+            ledger.append_history({"id": 1})
+            ledger.event("hello")
+        save_setting(home, "margin", "3G")
+    finally:
+        os.umask(old_umask)
+    for path in (ledger.path, ledger.peaks_path, ledger.history_path, ledger.events_path, home / "config.json"):
+        assert os.stat(path).st_mode & 0o777 == 0o664, path.name
+    assert os.stat(home / "lock").st_mode & 0o040  # group-readable for flock
