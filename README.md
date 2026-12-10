@@ -193,27 +193,75 @@ reserve memory for the calling process itself (for libraries that start an infer
 ## Python API
 
 ```python
-from aiseki import Scheduler
+from aiseki import Scheduler, State
 
 sched = Scheduler()  # the same queue as the CLI
 
 # Run a command when it fits (blocks; returns its exit code), or queue it in the background.
 code = sched.run(["python", "train.py"], mem="30G")
-job = sched.submit(["python", "eval.py"], mem="auto", name="eval", priority=5)
-sched.wait(job)
+job_id = sched.submit(["python", "eval.py"], mem="auto", name="eval", priority=5)
+code = sched.wait(job_id, timeout=3600)
 
 # Reserve memory for this process itself, e.g. before starting vLLM in-process.
-with sched.reserve(mem="20G", name="vllm-eval") as seat:
+with sched.reserve(mem="20G", name="vllm-eval", timeout=600) as seat:
     seat.apply_env()  # CUDA_VISIBLE_DEVICES and AISEKI_*, before CUDA starts
     ...
 
-status = sched.status()  # GPUs, jobs (dataclasses), warnings; status.to_dict() for JSON
+status = sched.status()  # GPUs, jobs (Job dataclasses), warnings; status.to_dict() for JSON
+waiting = [j for j in status.jobs if j.state is State.WAITING]
 ```
 
-Keyword arguments are those of `aiseki.JobSpec` (`mem`, `gpus`, `gpu_ids`, `name`, `priority`, `exclusive`,
-`on_exceed`, `cwd`), plus `unique=True` for idempotent submissions; `wait(job, timeout=...)` raises `TimeoutError`;
-`retry(job)` queues a finished job again. `Scheduler(home, **settings)` overrides settings. The GPU backend is a two-member protocol
-(`name`, `snapshot()`, see `aiseki.backends`); pass `gpu_backend=` to use another implementation.
+Top-level exports (imported lazily, so `import aiseki` is cheap): `Scheduler`, `Job`, `State`, `JobSpec`, `Seat`,
+`Status`, `Settings`, `BackendError`, and `limit_torch_memory`.
+
+**Opening a queue.** `Scheduler(home=None, *, settings=None, gpu_backend=None, **overrides)` opens the queue at `home`
+(default `$AISEKI_HOME` / `~/.local/state/aiseki`). `**overrides` accept any [setting](#settings) as a typed value or
+string (e.g. `margin="3G"`, `age=600`), raising `ValueError` on an unknown or invalid value. The GPU backend is a
+two-member protocol (`name: str`, `snapshot() -> Snapshot`, see `aiseki.backends`); pass `gpu_backend=` to use another
+implementation.
+
+**Job options (`JobSpec`).** `run`, `submit`, and `reserve` accept `JobSpec` keyword arguments: `mem="auto"` (`"30G"`,
+`"auto"`, `"auto:20G"`, or `"all"`), `gpus=1`, `gpu_ids=None` (`list[int]`), `name=None`, `priority=0`,
+`exclusive=False`, `on_exceed=None` (`"warn"`, `"block"`, or `"kill"`), and `cwd=os.getcwd()`. Bad arguments or a
+request that can never fit on the machine (more memory than a GPU minus `margin` or `budget`, more GPUs than available,
+or an unmanaged GPU in `gpu_ids`) raise `ValueError`.
+
+**`Scheduler` methods:**
+
+| method | returns | errors |
+|---|---|---|
+| `run(cmd, *, unique=False, **spec)` | `int \| None`: exit code (`128+N` on signal `N`, `127` if `cmd` cannot start). With `unique=True`, waits on an already-queued matching job instead (`None` if cancelled before starting or lost). | `ValueError` (bad or infeasible spec), `BackendError` |
+| `submit(cmd, *, unique=False, **spec)` | `int`: job id of the detached background job (or the existing id with `unique=True`). | `ValueError`, `BackendError`, `RuntimeError` (supervisor failed to start) |
+| `reserve(*, timeout=None, **spec)` | Context manager yielding a `Seat` for the calling process; released on exit. `on_exceed="kill"` acts as `"block"`. | `ValueError`, `BackendError`, `TimeoutError` (after `timeout` s), `RuntimeError` (already holds a reservation, or cancelled while waiting) |
+| `wait(job_id, timeout=None)` | `int \| None`: exit code once the job leaves the queue (`None` if cancelled before starting, lost, or unknown). | `TimeoutError` (still queued after `timeout` s) |
+| `cancel(job_id, kill=False)` | `str`: what was done (drops waiting jobs; stops running ones with `SIGTERM` → `SIGKILL` after `grace`, or `SIGKILL` immediately when `kill=True`). | `KeyError` (not in queue), `PermissionError` (another user's job) |
+| `retry(job_id)` | `int`: new job id queued with the finished job's original request and the current environment. | `KeyError` (not in history), `ValueError` (no longer fits), `BackendError` |
+| `status(refresh=True, finished=0)` | `Status`: GPUs, outside processes, active/waiting `Job`s, optionally the last `finished` history records, and warnings. When `refresh=True`, runs a pass if stale; GPU query failures go into `status.warnings`. | — |
+| `job(job_id)` | `Job \| None`: current ledger record, or `None` once it left the queue. | — |
+| `finished(job_id)` | `dict \| None`: history record of a finished job (`id`, `name`, `exit`, `gpus`, `reserved`, `peak`, `peak_per_gpu`, `started`, `ended`, `exceeded`, `killed`, `shared`, `log`, `user`, `request`, …), or `None`. | — |
+| `peaks()` / `forget(key)` | `dict` of measured peaks per key / `bool` (whether `key` had measurements to delete). | — |
+| `validate(spec: JobSpec)` | `float \| None`: resolved GiB per GPU (`None` for whole GPUs) if `spec` can fit. | `ValueError` (can never fit), `BackendError` |
+| `refresh(force=False)` | `bool`: whether a scheduling pass ran (skipped unless stale or `force=True`). | `BackendError` |
+
+**Return types:**
+
+- **`Job`** (in `status().jobs` and returned by `job()`): dataclass with request fields (`id`, `name`, `key`, `user`,
+  `cmd`, `cwd`, `mem: float | None`, `mem_spec`, `gpus`, `gpu_ids`, `exclusive`, `priority`, `on_exceed`, `submitted`,
+  `log`, `note`, `request`), live scheduling fields (`state: State`, `assigned: list[int]`,
+  `reserved: dict[int, float]`, `admitted_at`, `started_at`, `hold: list[int] | None`, `reason: str`,
+  `usage: dict[int, float]`, `peak: dict[int, float]`, `measured: bool`, `exceeded: list[int]`, `kill: bool`,
+  `orphan: bool`, `shared: bool`), properties `active` and `exclusive_gpu`, and `to_dict()` / `Job.from_dict(data)`.
+  Memory values are GiB per GPU; GPU dict keys are integer GPU indices. `State` is a `str` enum (`State.WAITING`,
+  `State.ADMITTED`, `State.RUNNING`).
+- **`Status`** (returned by `status()`): `gpus` (dicts with `index`, `name`, `total`, `used`, `ours`, `outside`,
+  `free`, `processes`, `visible`, `unexplained`, `managed`, `blocked`), `others` (outside GPU processes: `gpu`, `pid`,
+  `user`, `mem`), `jobs: list[Job]`, `finished: list[dict]`, `source`, `time`, `warnings: list[str]`, and `to_dict()`.
+- **`Seat`** (yielded by `reserve()`): `job_id: int`, `gpus: list[int]`, `reserved: dict[int, float]`,
+  `env: dict[str, str]`, and `apply_env()` to write `env` into `os.environ` before CUDA initialises.
+
+**Inside a job.** `limit_torch_memory(context_gib=0.5) -> float | None` reads `AISEKI_MEM_GIB` and caps PyTorch's
+caching allocator on every visible GPU at `reservation - context_gib`, returning the smallest fraction set (or `None`
+outside aiseki).
 
 ## Queue files
 

@@ -523,3 +523,45 @@ def test_outside_processes_count_at_their_recent_peak(machine, hold: float, coun
     m.outside([])
     sched.refresh(force=True)
     assert sched.status(refresh=False).gpus[0]["outside"] == 0  # gone from the GPU: forgotten
+
+
+def test_public_python_api_surface(tmp_path: Path) -> None:
+    """Top-level exports, docstrings, and private supervisor methods stay clean."""
+    import inspect
+
+    import aiseki
+    from aiseki import BackendError, Job, JobSpec, Scheduler, Seat, Settings, State, Status, limit_torch_memory
+
+    assert set(aiseki.__all__) >= {
+        "BackendError",
+        "Job",
+        "JobSpec",
+        "Scheduler",
+        "Seat",
+        "Settings",
+        "State",
+        "Status",
+        "limit_torch_memory",
+    }
+    for internal in ("register", "mark_started", "finish", "set_log", "remove_waiting"):
+        assert not hasattr(Scheduler, internal)
+
+    for obj in (BackendError, Job, JobSpec, Scheduler, Seat, Settings, State, Status, limit_torch_memory):
+        assert inspect.getdoc(obj), f"{obj!r} is missing a docstring"
+        if inspect.isclass(obj):
+            for name, val in vars(obj).items():
+                if name.startswith("_") and name != "__init__":
+                    continue
+                if name == "__init__" and not inspect.isfunction(val):
+                    continue
+                target = (
+                    val.fget
+                    if isinstance(val, property)
+                    else (val.__func__ if isinstance(val, (classmethod, staticmethod)) else val)
+                )
+                if callable(target):
+                    assert inspect.getdoc(target), f"{obj.__name__}.{name} is missing a docstring"
+
+    bad = Scheduler(tmp_path / "home", backend=f"fake:{tmp_path / 'missing'}")
+    with pytest.raises(BackendError, match="not found"):
+        bad.submit(["true"], mem="1G")

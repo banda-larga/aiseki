@@ -40,6 +40,8 @@ class GpuProcess:
 
 @dataclass(frozen=True)
 class Snapshot:
+    """A point-in-time reading of every GPU's memory and the processes using it."""
+
     gpus: tuple[Gpu, ...]
     processes: tuple[GpuProcess, ...]
     source: str
@@ -47,9 +49,13 @@ class Snapshot:
 
 
 class Backend(Protocol):
+    """Protocol for GPU backends: a ``name`` and a ``snapshot()`` method."""
+
     name: str
 
-    def snapshot(self) -> Snapshot: ...
+    def snapshot(self) -> Snapshot:
+        """Query the GPUs and return a :class:`Snapshot`. Raise :class:`BackendError` on failure."""
+        ...
 
 
 class BackendError(RuntimeError):
@@ -80,6 +86,7 @@ class NvmlBackend:
             raise BackendError(f"NVML device query failed: {exc}") from exc
 
     def snapshot(self) -> Snapshot:
+        """Query every GPU via NVML and return a :class:`Snapshot`."""
         nvml = self._nvml
         gpus: list[Gpu] = []
         procs: dict[tuple[int, int], GpuProcess] = {}  # a process can be listed as compute and graphics
@@ -126,6 +133,7 @@ class SmiBackend:
         return [[cell.strip() for cell in line.split(",")] for line in out.splitlines() if line.strip()]
 
     def snapshot(self) -> Snapshot:
+        """Query every GPU via ``nvidia-smi`` and return a :class:`Snapshot`."""
         gpus = []
         by_uuid = {}
         for index, uuid, name, total, free in self._query("--query-gpu=index,uuid,name,memory.total,memory.free"):

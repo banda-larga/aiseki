@@ -10,11 +10,14 @@ from aiseki.procs import ProcRef
 
 
 class State(str, Enum):
+    """Lifecycle state of a job in the queue."""
+
     WAITING = "waiting"
     """Registered, not admitted yet."""
     ADMITTED = "admitted"
     """Memory reserved; the supervisor is starting the command."""
     RUNNING = "running"
+    """Command started and holding its reservation."""
 
 
 @dataclass
@@ -75,6 +78,7 @@ class Job:
 
     @property
     def active(self) -> bool:
+        """True while the job holds a reservation (``ADMITTED`` or ``RUNNING``)."""
         return self.state in (State.ADMITTED, State.RUNNING)
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,6 +87,7 @@ class Job:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
+        """Reconstruct a :class:`Job` from a dictionary produced by :meth:`to_dict`."""
         known = {f.name for f in fields(cls)}
         values = {k: v for k, v in data.items() if k in known}
         values["state"] = State(values.get("state", "waiting"))

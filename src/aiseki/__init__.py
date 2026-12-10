@@ -17,19 +17,35 @@ import os
 from typing import TYPE_CHECKING, Any
 
 __version__ = "0.1.0"
-__all__ = ["JobSpec", "Scheduler", "Seat", "Settings", "Status", "limit_torch_memory", "main"]
+__all__ = [
+    "BackendError",
+    "Job",
+    "JobSpec",
+    "Scheduler",
+    "Seat",
+    "Settings",
+    "State",
+    "Status",
+    "limit_torch_memory",
+    "main",
+]
 
 if TYPE_CHECKING:
+    from aiseki.backends import BackendError
+    from aiseki.jobs import Job, State
     from aiseki.scheduler import Scheduler, Seat, Status
     from aiseki.settings import Settings
     from aiseki.spec import JobSpec
 
 _LAZY = {
+    "BackendError": "aiseki.backends",
+    "Job": "aiseki.jobs",
+    "JobSpec": "aiseki.spec",
     "Scheduler": "aiseki.scheduler",
     "Seat": "aiseki.scheduler",
-    "Status": "aiseki.scheduler",
     "Settings": "aiseki.settings",
-    "JobSpec": "aiseki.spec",
+    "State": "aiseki.jobs",
+    "Status": "aiseki.scheduler",
 }
 
 

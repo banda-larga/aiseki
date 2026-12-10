@@ -201,7 +201,7 @@ class Supervisor:
                 )
                 holding = True
             for sig in waker.wait(WAIT_INTERVAL):
-                self.sched.remove_waiting(job_id)
+                self.sched._remove_waiting(job_id)
                 self.say(f"job {job_id} cancelled ({signal.Signals(sig).name}) before it started")
                 return 128 + sig
             # Running jobs poll anyway; among waiting ones only the first does, unless polling has stalled. The
@@ -219,12 +219,12 @@ class Supervisor:
             child = subprocess.Popen(job.cmd, cwd=job.cwd, env=env, **_isolation(session))
         except OSError as exc:
             self.say(f"job {job.id} could not start: {exc}")
-            self.sched.finish(job.id, 127)
+            self.sched._finish(job.id, 127)
             return 127
         command = procs.ref(child.pid) or procs.ProcRef(child.pid, "")  # "": it exited already
-        self.sched.mark_started(job.id, command, session)
+        self.sched._mark_started(job.id, command, session)
         code = self._watch(job, child, waker)
-        self.sched.finish(job.id, code)
+        self.sched._finish(job.id, code)
         self.say(f"job {job.id} finished: exit {code}")
         return code
 
@@ -314,6 +314,11 @@ def spawn_detached(sched: Scheduler, spec: JobSpec, unique: bool = False) -> int
     proc.stderr.close()
     proc.wait()  # the intermediate process exits at once; the supervisor runs on as its child
     if "error" in reply:
+        kind = reply.get("type")
+        if kind == "backend":
+            raise BackendError(reply["error"])
+        if kind == "os":
+            raise OSError(reply["error"])
         raise ValueError(reply["error"])
     return int(reply["id"])
 
@@ -329,15 +334,21 @@ def _detached_main() -> int:
     sched = Scheduler(request["home"], settings=Settings().with_values(request["settings"]))
     spec = JobSpec(**request["spec"])
     try:
-        job = sched.register(spec, procs.current(), unique=request["unique"])
+        job = sched._register(spec, procs.current(), unique=request["unique"])
     except DuplicateJob as duplicate:
         _reply({"id": duplicate.job_id})
         return 0
-    except (ValueError, BackendError, OSError) as exc:
-        _reply({"error": str(exc)})
+    except BackendError as exc:
+        _reply({"error": str(exc), "type": "backend"})
+        return 2
+    except OSError as exc:
+        _reply({"error": str(exc), "type": "os"})
+        return 2
+    except ValueError as exc:
+        _reply({"error": str(exc), "type": "value"})
         return 2
     log = sched.ledger.log_path(job.id)
-    sched.set_log(job.id, str(log))
+    sched._set_log(job.id, str(log))
     _reply({"id": job.id})
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     devnull = os.open(os.devnull, os.O_RDONLY)
@@ -367,7 +378,7 @@ def hold_seat(sched: Scheduler, spec: JobSpec, timeout: float | None) -> Iterato
         raise RuntimeError("this process already holds a aiseki reservation; release it first")
     if (spec.on_exceed or sched.settings.on_exceed) == "kill":
         spec.on_exceed = "block"  # nobody supervises this process: it cannot be stopped on its behalf
-    job = sched.register(spec, me, root=me)
+    job = sched._register(spec, me, root=me)
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
         sched.refresh(force=True)
@@ -384,9 +395,9 @@ def hold_seat(sched: Scheduler, spec: JobSpec, timeout: float | None) -> Iterato
             time.sleep(WAIT_INTERVAL)
             sched.refresh()
     except BaseException:
-        sched.remove_waiting(job.id)
+        sched._remove_waiting(job.id)
         raise
-    sched.mark_started(job.id)
+    sched._mark_started(job.id)
     seat = Seat(current.id, current.assigned, current.reserved, seat_env(sched, current))
     stop = threading.Event()
     monitor = threading.Thread(target=_monitor_seat, args=(sched, job.id, stop), daemon=True, name="aiseki-monitor")
@@ -396,7 +407,7 @@ def hold_seat(sched: Scheduler, spec: JobSpec, timeout: float | None) -> Iterato
     finally:
         stop.set()
         monitor.join()
-        sched.finish(job.id, 0)
+        sched._finish(job.id, 0)
 
 
 def _monitor_seat(sched: Scheduler, job_id: int, stop: threading.Event) -> None:

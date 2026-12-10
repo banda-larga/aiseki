@@ -66,6 +66,7 @@ class JobSpec:
         return os.path.basename(self.cmd[0])
 
     def to_dict(self) -> dict[str, Any]:
+        """Return this job specification as a plain dictionary."""
         return asdict(self)
 
 

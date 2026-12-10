@@ -29,6 +29,8 @@ from aiseki.procs import pid_exists
 
 
 class FakeBackend:
+    """File-backed GPU backend for tests and demos (``fake:<dir>``)."""
+
     name = "fake"
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
@@ -44,6 +46,7 @@ class FakeBackend:
             return None
 
     def snapshot(self) -> Snapshot:
+        """Read the machine's JSON files and return a :class:`Snapshot`."""
         spec = self._load("gpus.json")
         if not isinstance(spec, dict) or not isinstance(spec.get("gpus"), list):
             raise BackendError(f"fake backend: {self.dir / 'gpus.json'} is not a valid machine description")

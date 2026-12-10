@@ -51,6 +51,7 @@ class Status:
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable dictionary of this status snapshot."""
         return {
             "time": self.time,
             "source": self.source,
@@ -80,6 +81,12 @@ class Scheduler:
         gpu_backend: Backend | None = None,
         **overrides: Any,
     ) -> None:
+        """Open the queue at ``home`` (default ``$AISEKI_HOME`` or ``~/.local/state/aiseki``).
+
+        Settings are loaded from defaults, ``<home>/config.json``, ``AISEKI_*`` environment variables, and
+        ``**overrides`` (or from ``settings`` with ``**overrides`` applied). Raises :exc:`ValueError` on an unknown
+        or invalid setting. Pass ``gpu_backend`` to use a custom :class:`aiseki.backends.Backend`.
+        """
         self.home = Path(home).expanduser() if home is not None else default_home()
         self.ledger = Ledger(self.home)
         self.settings = settings.with_values(overrides) if settings else load_settings(self.home, overrides)
@@ -87,6 +94,7 @@ class Scheduler:
 
     @property
     def backend(self) -> Backend:
+        """The GPU backend, opened lazily on first use."""
         if self._backend is None:
             self._backend = open_backend(self.settings.backend)
         return self._backend
@@ -94,7 +102,10 @@ class Scheduler:
     # -- scheduling passes -----------------------------------------------------------------------------------------
 
     def refresh(self, force: bool = False) -> bool:
-        """Run a scheduling pass if the last one is older than ``poll`` (always if ``force``). True if one ran."""
+        """Run a scheduling pass if the last one is older than ``poll`` (always if ``force``). Returns True if one ran.
+
+        Raises :exc:`aiseki.backends.BackendError` if the GPU query fails.
+        """
         if not force and not self._stale():
             return False
         with self.ledger.lock("poll.lock", blocking=force) as acquired:
@@ -209,7 +220,7 @@ class Scheduler:
             if supervisor_alive or job.root in living or (job.pgid is not None and procs.group_alive(job.pgid)):
                 job.orphan = not supervisor_alive
                 continue
-            self._finish(state, job, None, now)
+            self._finish_locked(state, job, None, now)
         self._sweep_tmp()
 
     def _sweep_tmp(self) -> None:
@@ -255,7 +266,7 @@ class Scheduler:
 
     # -- job lifecycle (used by supervisors and reservations) -------------------------------------------------------
 
-    def register(
+    def _register(
         self, spec: JobSpec, supervisor: procs.ProcRef, root: procs.ProcRef | None = None, unique: bool = False
     ) -> Job:
         """Add a waiting job. Raises ValueError if the request can never fit on this machine, and with ``unique``
@@ -291,7 +302,10 @@ class Scheduler:
         return job
 
     def validate(self, spec: JobSpec) -> float | None:
-        """Raise ValueError if ``spec`` can never fit on this machine; returns its GiB per GPU (None: whole GPUs)."""
+        """Check whether ``spec`` can fit on this machine; returns its GiB per GPU (None: whole GPUs).
+
+        Raises :exc:`ValueError` if it can never fit, or :exc:`aiseki.backends.BackendError` if the GPU query fails.
+        """
         return self._resolve(spec)[0]
 
     def _resolve(self, spec: JobSpec) -> tuple[float | None, str]:
@@ -327,7 +341,7 @@ class Scheduler:
                 + (f", budget {fmt_gib(self.settings.budget)})" if self.settings.budget is not None else ")")
             )
 
-    def mark_started(self, job_id: int, command: procs.ProcRef | None = None, session: bool = False) -> None:
+    def _mark_started(self, job_id: int, command: procs.ProcRef | None = None, session: bool = False) -> None:
         """Mark a job running. ``command`` is the job's process, leader of its process group (and of its session
         with ``session``); an in-process reservation has none (it was registered with its root)."""
         with self.ledger.transaction() as state:
@@ -341,16 +355,16 @@ class Scheduler:
                 job.pgid = command.pid
                 job.sid = command.pid if session else None
 
-    def finish(self, job_id: int, exit_code: int | None) -> None:
+    def _finish(self, job_id: int, exit_code: int | None) -> None:
         """Release a job's reservation, record its history and peak, and admit what now fits."""
         with self.ledger.transaction() as state:
             job = state.jobs.get(job_id)
             if job is not None:
-                self._finish(state, job, exit_code, time.time())
+                self._finish_locked(state, job, exit_code, time.time())
         with suppress(BackendError):  # if the GPU query fails, the next poller admits the waiting jobs
             self.refresh(force=True)
 
-    def _finish(self, state: LedgerState, job: Job, exit_code: int | None, now: float) -> None:
+    def _finish_locked(self, state: LedgerState, job: Job, exit_code: int | None, now: float) -> None:
         del state.jobs[job.id]
         if job.state is not State.RUNNING:
             self.ledger.event(f"cancel job {job.id} {job.name} ({job.state.value})")
@@ -366,10 +380,22 @@ class Scheduler:
         code = "lost (processes gone)" if exit_code is None else f"exit {exit_code}"
         self.ledger.event(f"finish job {job.id} {job.name}: {code} after {seconds:.0f}s, peak {fmt_gib(peak)}")
 
-    def set_log(self, job_id: int, log: str) -> None:
+    def _set_log(self, job_id: int, log: str) -> None:
+        """Record the path of a detached job's log file."""
         with self.ledger.transaction() as state:
             if job_id in state.jobs:
                 state.jobs[job_id].log = log
+
+    def _remove_waiting(self, job_id: int) -> bool:
+        """Remove a job that has not started. False if it already runs (or is gone)."""
+        with self.ledger.transaction() as state:
+            job = state.jobs.get(job_id)
+            if job is None or job.state is State.RUNNING:
+                return False
+            self._finish_locked(state, job, None, time.time())
+            return True
+
+    # -- user-facing operations ---------------------------------------------------------------------------------------
 
     def job(self, job_id: int) -> Job | None:
         """The job's current ledger record, or None once it left the ledger."""
@@ -378,19 +404,11 @@ class Scheduler:
         except LedgerCorrupt:
             return None
 
-    def remove_waiting(self, job_id: int) -> bool:
-        """Remove a job that has not started. False if it already runs (or is gone)."""
-        with self.ledger.transaction() as state:
-            job = state.jobs.get(job_id)
-            if job is None or job.state is State.RUNNING:
-                return False
-            self._finish(state, job, None, time.time())
-            return True
-
-    # -- user-facing operations ---------------------------------------------------------------------------------------
-
     def status(self, refresh: bool = True, finished: int = 0) -> Status:
-        """Current GPUs and jobs. ``refresh`` runs a pass first if the last one is stale."""
+        """Current GPUs and jobs (plus the last ``finished`` history records).
+
+        ``refresh`` runs a pass first if the last one is stale; backend errors are reported in ``status.warnings``.
+        """
         warnings = []
         if refresh:
             try:
@@ -425,7 +443,10 @@ class Scheduler:
 
     def cancel(self, job_id: int, kill: bool = False) -> str:
         """Cancel a job: drop it if it has not started, else stop it (SIGTERM via its supervisor, which escalates to
-        SIGKILL after ``grace``; ``kill``: SIGKILL at once). Returns what was done."""
+        SIGKILL after ``grace``; ``kill``: SIGKILL at once). Returns what was done.
+
+        Raises :exc:`KeyError` if ``job_id`` is not in the queue, or :exc:`PermissionError` if owned by another user.
+        """
         job = self.job(job_id)
         if job is None:
             raise KeyError(f"no job {job_id} in the queue")
@@ -434,7 +455,7 @@ class Scheduler:
         if supervisor is not None and supervisor not in procs.alive([supervisor]):
             supervisor = None
         if job.state is not State.RUNNING:
-            if self.remove_waiting(job_id) and supervisor is not None:
+            if self._remove_waiting(job_id) and supervisor is not None:
                 os.kill(supervisor.pid, signal.SIGTERM)
             return f"job {job_id} removed from the queue"
         if supervisor is not None and not kill:
@@ -483,30 +504,39 @@ class Scheduler:
     # -- running jobs -------------------------------------------------------------------------------------------------
 
     def run(self, cmd: list[str], *, unique: bool = False, **spec: Any) -> int | None:
-        """Run a command when it fits, in this process (blocking); returns its exit code. See :class:`JobSpec`.
+        """Run a command when it fits, in this process (blocking); returns its exit code (``128 + N`` on signal ``N``,
+        ``127`` if ``cmd`` cannot start). See :class:`JobSpec`.
 
-        With ``unique``, if the same job (name, else command line) is already queued, wait for it instead.
+        With ``unique``, if the same job (name, else command line) is already queued, wait for it instead (returns
+        ``None`` if that job was cancelled before starting or lost). Raises :exc:`ValueError` if the request is
+        invalid or can never fit, or :exc:`aiseki.backends.BackendError` if the GPU query fails.
         """
         from aiseki.supervisor import Supervisor
 
         try:
-            job = self.register(JobSpec(cmd=list(cmd), **spec), procs.current(), unique=unique)
+            job = self._register(JobSpec(cmd=list(cmd), **spec), procs.current(), unique=unique)
         except DuplicateJob as duplicate:
             return self.wait(duplicate.job_id)
         return Supervisor(self, job).run()
 
     def submit(self, cmd: list[str], *, unique: bool = False, **spec: Any) -> int:
-        """Queue a command in the background (a detached supervisor process); returns the job id.
+        """Queue a command in the background (a detached supervisor process); returns the job id. See :class:`JobSpec`.
 
         With ``unique``, if the same job (name, else command line) is already queued, returns its id instead: a
-        retried submission does not queue the work twice.
+        retried submission does not queue the work twice. Raises :exc:`ValueError` if the request is invalid or can
+        never fit, :exc:`aiseki.backends.BackendError` if the GPU query fails, or :exc:`RuntimeError` if the
+        supervisor process fails to start.
         """
         from aiseki.supervisor import spawn_detached
 
         return spawn_detached(self, JobSpec(cmd=list(cmd), **spec), unique)
 
     def retry(self, job_id: int) -> int:
-        """Queue a finished job again (same request; the current environment). Returns the new job id."""
+        """Queue a finished job again (same request; the current environment). Returns the new job id.
+
+        Raises :exc:`KeyError` if ``job_id`` is not in history, :exc:`ValueError` if its request can no longer fit,
+        or :exc:`aiseki.backends.BackendError` if the GPU query fails.
+        """
         record = self.finished(job_id)
         if record is None or not record.get("request"):
             raise KeyError(f"no finished job {job_id} in the history")
@@ -518,6 +548,9 @@ class Scheduler:
 
         Processes started by this one count towards the reservation. ``on_exceed=kill`` acts as ``block`` here:
         nothing supervises this process. Without a ``name``, measured peaks are keyed by this program's command line.
+        Raises :exc:`ValueError` if the request is invalid or can never fit, :exc:`aiseki.backends.BackendError` if
+        the GPU query fails, :exc:`TimeoutError` after ``timeout`` seconds, or :exc:`RuntimeError` if this process
+        already holds a reservation or the reservation is cancelled while waiting.
         """
         from aiseki.supervisor import hold_seat
 
