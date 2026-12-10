@@ -1,10 +1,11 @@
 # aiseki
 
-*相席 (aiseki): sharing a table with strangers when the restaurant is full.* Your jobs share the GPU with other
-people's processes, each keeping its own space.
+*相席 (aiseki): sharing a table with strangers when the restaurant is full.* Your jobs share each GPU with each other
+— and with other people's processes — each keeping its own space.
 
-**Queue GPU jobs on a shared machine and run as many at once as fit in GPU memory.**
-No daemon, no root, no config. It counts the memory your colleagues' processes really use.
+**Queue GPU jobs on one machine and run as many at once as fit in GPU memory.**
+No daemon, no root, no config. Saturate your own card with concurrent jobs or share a box with colleagues — it counts
+what every process on the GPU really uses.
 
 ```bash
 uvx aiseki run --mem 30G -- python train.py --lr 1e-5    # waits until 30 GiB fit, runs, releases
@@ -99,7 +100,7 @@ see everyone else's as outside usage, so nobody is over-committed.
 
 ## Why
 
-A shared GPU box rarely runs one job per GPU: an 80 GB card fits a training run, two evals and a colleague's notebook.
+A GPU box rarely needs one job per GPU: an 80 GB card fits a training run, two evals and a notebook at the same time.
 Splitting it by hand means guessing reservations, polling `nvidia-smi`, and losing races when two people start at the
 same moment. The established tools hand out whole GPUs, need a daemon or an admin, or count "slots" that know nothing
 about memory; the few that do look at memory are young (see [Compared with](#compared-with)). aiseki does one thing: it admits a job when its memory fits next to what

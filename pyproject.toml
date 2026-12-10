@@ -1,7 +1,7 @@
 [project]
 name = "aiseki"
 version = "0.1.0"
-description = "Queue GPU jobs on a shared machine and run as many at once as fit in GPU memory. No daemon, no root."
+description = "Queue GPU jobs on one machine and pack as many at once as fit in real GPU memory. No daemon, no root, no config."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
